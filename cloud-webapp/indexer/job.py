@@ -23,6 +23,7 @@ Env:
   MATCHER_DIR         where matcher/*.py lives (default ../matcher, /app/matcher in Docker)
   FORCE_REINDEX=1     ignore the old manifest, re-embed everything
   LIMIT               cap photo count. FRESH EVENTS ONLY — see below.
+  INDEX_CHECKPOINT=0  don't read or write the resume checkpoint (see Checkpoint)
 
 LIMIT is not a safe "try it on a few photos" switch on an event that is ALREADY
 indexed. It truncates the Drive listing before anything else, so every photo
@@ -42,6 +43,7 @@ import logging
 import os
 import sys
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
@@ -74,6 +76,28 @@ DEFAULT_CONCURRENCY = 8
 # stale-state recovery keys off the timestamp this refreshes, so any change
 # here has to stay far below STALE_INDEX_MS in api/src/routes/events.ts.
 HEARTBEAT_SEC = 30
+
+# Incremental checkpointing. The store + manifest are written only at the END of
+# a run, so before this a killed run (task timeout, OOM, a preempted instance)
+# made ZERO progress and its retry hit the same wall from photo one — at the
+# NYC Marathon's scale (24h task timeout ≈ 180k new photos) that is the only
+# ceiling left. Every CHECKPOINT_SEC the run appends what it has embedded since
+# the last checkpoint to `<eventId>/index-checkpoint/`, and the next run resumes
+# those photos instead of re-downloading and re-embedding them.
+#
+# It is a SEPARATE prefix from `embeddings/` on purpose: the matcher reloads
+# whenever the live manifest changes, and holds two copies of the store while it
+# does, so checkpointing into the live store would push a full reload of a
+# growing event every few minutes. The live manifest stays end-of-run only.
+CHECKPOINT_SEC = 300
+# A checkpoint not written for this long is discarded rather than resumed: it
+# carries embeddings made by code that may since have changed without a model
+# version bump (e.g. the per-face quality fields). Its photos are simply
+# re-embedded, which is what a run without checkpointing would do anyway.
+CHECKPOINT_MAX_AGE_SEC = 7 * 86400
+CHECKPOINT_ENABLED = os.environ.get("INDEX_CHECKPOINT", "1") != "0"
+CKPT_DIR = "index-checkpoint"
+CKPT_INDEX = "index.json"
 
 EMB_DIR = "embeddings"
 FILES = {"face": "faces.npy", "person": "persons.npy"}
@@ -438,6 +462,163 @@ def _write_store(blobs, event_id: str, manifest: dict,
                 content_type="application/json")
 
 
+def _json_default(o):
+    """numpy scalars/arrays (boxes and scores come out of ONNX) → plain JSON."""
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, np.generic):
+        return o.item()
+    raise TypeError(f"not JSON serializable: {type(o).__name__}")
+
+
+class Checkpoint:
+    """Append-only progress for one event's in-flight index run.
+
+    Layout under `<eventId>/index-checkpoint/`:
+      seg-<id>.npz   faces + persons vectors for one batch of photos
+      seg-<id>.json  per-photo metadata for that batch (photoId, md5, mimeType,
+                     exif, face/person rows) — row counts slice the vectors
+      index.json     {modelVersion, updatedAt, segments: [<id>, ...]}
+
+    **Write order is the invariant**: npz, then json, then index. A segment is
+    only reachable through the index, so a run killed mid-checkpoint leaves at
+    worst an unlisted segment (garbage, never misread) — the same reason the
+    live store writes its manifest last.
+
+    Segments are append-only so each checkpoint costs only the photos since the
+    last one; rewriting a cumulative file would grow with the event (~23 KB a
+    photo, so ~2.5 GB at 100k) every five minutes.
+
+    **Every failure here is non-fatal.** A checkpoint is an optimisation: an
+    unreadable one is ignored (its photos get re-embedded), a failed write loses
+    only that segment's head start. Nothing may fail an otherwise good run.
+
+    `infra/scripts/sweep-stranded-derivatives.sh` reads `index.json` + `seg-*.json` too:
+    a resumable photo's derivatives exist while it is in no manifest and has no
+    Firestore doc, which is exactly what a stranded one looks like.
+    """
+
+    def __init__(self, blobs, event_id: str, model_version: str,
+                 face_dim: int, person_dim: int, enabled: bool = True):
+        self.blobs, self.event_id, self.model_version = blobs, event_id, model_version
+        self.face_dim, self.person_dim, self.enabled = face_dim, person_dim, enabled
+        self.segments: list[str] = []
+
+    def _rel(self, name: str) -> str:
+        return f"{self.event_id}/{CKPT_DIR}/{name}"
+
+    def load(self) -> dict[str, dict]:
+        """photoId → {"md5", "mimeType", "result"} where `result` has the shape
+        `_process` returns (faces/persons with embeddings, exif)."""
+        if not self.enabled:
+            return {}
+        try:
+            if not self.blobs.exists(self._rel(CKPT_INDEX)):
+                return {}
+            idx = json.loads(self.blobs.read(self._rel(CKPT_INDEX)).decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("checkpoint index unreadable, starting fresh (%s)", exc)
+            return {}
+
+        segments = [str(s) for s in idx.get("segments", [])]
+        age = time.time() - float(idx.get("updatedAtEpoch") or 0)
+        if idx.get("modelVersion") != self.model_version:
+            log.info("checkpoint is for model %s, not %s: discarded",
+                     idx.get("modelVersion"), self.model_version)
+            self._clear(segments)
+            return {}
+        if age > CHECKPOINT_MAX_AGE_SEC:
+            log.info("checkpoint is %.1f days old: discarded", age / 86400)
+            self._clear(segments)
+            return {}
+
+        out: dict[str, dict] = {}
+        for seg in segments:
+            try:
+                meta = json.loads(self.blobs.read(self._rel(f"seg-{seg}.json")).decode("utf-8"))
+                arrs = np.load(io.BytesIO(self.blobs.read(self._rel(f"seg-{seg}.npz"))),
+                               allow_pickle=False)
+                faces, persons = arrs["faces"], arrs["persons"]
+            except Exception as exc:  # noqa: BLE001
+                # Dropped from the index on the next write; its photos re-embed.
+                log.warning("checkpoint segment %s unreadable, skipped (%s)", seg, exc)
+                continue
+            fi = pi = 0
+            for p in meta.get("photos", []):
+                rf, rp = [], []
+                for row in p["faces"]:
+                    rf.append({**row, "embedding": faces[fi]})
+                    fi += 1
+                for row in p["persons"]:
+                    rp.append({**row, "embedding": persons[pi]})
+                    pi += 1
+                exif = p.get("exif") or [None, None]
+                out[p["photoId"]] = {"md5": p.get("md5", ""), "mimeType": p.get("mimeType"),
+                                     "result": {"faces": rf, "persons": rp,
+                                                "exif": (exif[0], exif[1])}}
+            self.segments.append(seg)
+        if out:
+            log.info("checkpoint: %d photo(s) resumable from %d segment(s)",
+                     len(out), len(self.segments))
+        return out
+
+    def add(self, entries: list[tuple[dict, dict]]) -> None:
+        """Append one segment holding `entries` = [(drive file, _process result)]."""
+        if not self.enabled or not entries:
+            return
+        photos, fv, pv = [], [], []
+        for f, r in entries:
+            photos.append({
+                "photoId": f["id"], "md5": f.get("md5Checksum", ""),
+                "mimeType": f.get("mimeType"), "exif": list(r.get("exif") or (None, None)),
+                "faces": [{"box": x["box"], "score": x["score"],
+                           "quality": _face_quality_meta(x.get("quality"))}
+                          for x in r["faces"]],
+                "persons": [{"box": x["box"], "score": x["score"],
+                             "source": x.get("source", "detector")} for x in r["persons"]],
+            })
+            fv.extend(np.asarray(x["embedding"], np.float32) for x in r["faces"])
+            pv.extend(np.asarray(x["embedding"], np.float32) for x in r["persons"])
+        faces = np.stack(fv) if fv else np.zeros((0, self.face_dim), np.float32)
+        persons = np.stack(pv) if pv else np.zeros((0, self.person_dim), np.float32)
+
+        seg = f"{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}"
+        buf = io.BytesIO()
+        np.savez(buf, faces=faces, persons=persons)
+        self.blobs.write(self._rel(f"seg-{seg}.npz"), buf.getvalue())
+        self.blobs.write(self._rel(f"seg-{seg}.json"),
+                         json.dumps({"photos": photos}, default=_json_default).encode("utf-8"),
+                         content_type="application/json")
+        self.segments.append(seg)
+        now = time.time()
+        self.blobs.write(self._rel(CKPT_INDEX), json.dumps({
+            "version": 1, "eventId": self.event_id, "modelVersion": self.model_version,
+            "updatedAtEpoch": now,
+            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            "segments": self.segments,
+        }).encode("utf-8"), content_type="application/json")
+        log.info("checkpoint: +%d photo(s) in segment %s (%d segment(s))",
+                 len(entries), seg, len(self.segments))
+
+    def clear(self) -> None:
+        """Drop the checkpoint once the live store holds everything in it."""
+        if self.enabled:
+            self._clear(self.segments)
+            self.segments = []
+
+    def _clear(self, segments: list[str]) -> None:
+        # Index FIRST: once it is gone no reader can reach a segment, so a run
+        # killed part-way through leaves only unreachable garbage, never an
+        # index pointing at missing segments.
+        rels = [self._rel(CKPT_INDEX)] + [self._rel(f"seg-{s}.{ext}")
+                                          for s in segments for ext in ("json", "npz")]
+        for rel in rels:
+            try:
+                self.blobs.remove(rel)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("checkpoint cleanup skipped %s (%s)", rel, exc)
+
+
 def _remove_photo_blobs(blobs, event_id: str, pid: str, mime_type: str | None) -> None:
     """Delete the three derivatives of a photo that is no longer in Drive.
 
@@ -551,9 +732,36 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
     changed = []
     for f in files:
         pid, md5 = f["id"], f.get("md5Checksum", "")
-        if pid in prev_photos and md5 and prev_photos[pid].get("md5") == md5 and pid in prev_rows:
+        # NOT gated on `pid in prev_rows`: a photo with no face and no person
+        # (scenery, a finish-line sign) has a `photos` entry but no rows, and
+        # requiring rows re-downloaded and re-embedded it on EVERY run.
+        if pid in prev_photos and md5 and prev_photos[pid].get("md5") == md5:
             continue  # assembled below from the previous run
         changed.append(f)
+
+    # Resume what a previous, killed run already embedded. Matched on md5 so a
+    # photo replaced in Drive since then is re-embedded; a file with no md5 is
+    # never resumed (unknown ≠ unchanged). Its derivatives were written by that
+    # run's `_process`, so skipping `_process` loses nothing. FORCE_REINDEX does
+    # not bypass this: it discards the previous MANIFEST, while every checkpoint
+    # row was embedded fresh under this same model version — which is exactly
+    # what a force run that died at hour 20 needs to keep.
+    ckpt = Checkpoint(blobs, cfg.event_id, model_version, face_dim, person_dim,
+                      enabled=CHECKPOINT_ENABLED)
+    saved = ckpt.load()
+    results: dict[str, dict] = {}
+    to_process = []
+    for f in changed:
+        s = saved.get(f["id"])
+        md5 = f.get("md5Checksum", "")
+        if s and md5 and s["md5"] == md5:
+            results[f["id"]] = s["result"]
+        else:
+            to_process.append(f)
+    resumed = len(results)
+    if resumed:
+        log.info("resuming %d photo(s) from checkpoint; %d left to process",
+                 resumed, len(to_process))
 
     # The heavy stage (Drive download → embed → 2 encodes → 3 GCS writes) runs
     # concurrently. Each worker is self-contained and returns its result; no
@@ -572,8 +780,8 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
         return result
 
     workers = concurrency or int(os.environ.get("INDEX_CONCURRENCY", DEFAULT_CONCURRENCY))
-    workers = max(1, min(workers, len(changed) or 1))
-    log.info("processing %d changed photos with %d worker(s)", len(changed), workers)
+    workers = max(1, min(workers, len(to_process) or 1))
+    log.info("processing %d changed photos with %d worker(s)", len(to_process), workers)
 
     def beat(processed: int) -> None:
         """Refresh `indexState` mid-run. Best-effort: a metadata hiccup must not
@@ -584,17 +792,25 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
         except Exception as exc:  # noqa: BLE001
             log.warning("progress heartbeat skipped (%s)", exc)
 
-    beat(0)  # publish the denominator before the first photo lands
+    beat(resumed)  # publish the denominator before the first photo lands
 
-    results: dict[str, dict] = {}
+    def save(pending: list) -> None:
+        """Append a checkpoint segment. Best-effort, like the heartbeat."""
+        try:
+            ckpt.add(pending)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("checkpoint write skipped (%s)", exc)
+
+    pending: list[tuple[dict, dict]] = []  # finished since the last checkpoint
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_process, f): f for f in changed}
-        done = 0
-        last_beat = time.monotonic()
+        futures = {pool.submit(_process, f): f for f in to_process}
+        done = resumed
+        last_beat = last_ckpt = time.monotonic()
         for fut in as_completed(futures):
             f = futures[fut]
             try:
                 results[f["id"]] = fut.result()
+                pending.append((f, results[f["id"]]))
             except Exception as exc:
                 log.warning("SKIP %s (%s): %s", f["relPath"], f["id"], exc)
                 results[f["id"]] = None  # mark skipped; assembled below
@@ -605,6 +821,12 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
             if now - last_beat >= HEARTBEAT_SEC:
                 last_beat = now
                 beat(done)
+            if pending and now - last_ckpt >= CHECKPOINT_SEC:
+                save(pending)
+                pending, last_ckpt = [], time.monotonic()
+    # The tail too: assembly, the np.stack and the store write still lie ahead,
+    # and at 100k+ photos those are where memory peaks.
+    save(pending)
 
     # ── Capture time (CAPTURE_TIME_SORT_DESIGN) ──────────────────────────────
     # Resolve takenAt + source per photo: EXIF (from the bytes _process read) →
@@ -681,10 +903,11 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
 
         club, tag = folder_scope(f["relPath"])
 
-        if unchanged and pid in prev_rows:
-            for meta, vec in prev_rows[pid]["face"]:
+        if unchanged:
+            rows = prev_rows.get(pid, {"face": [], "person": []})  # none = no detections
+            for meta, vec in rows["face"]:
                 faces_meta.append(meta), faces_vecs.append(vec)
-            for meta, vec in prev_rows[pid]["person"]:
+            for meta, vec in rows["person"]:
                 persons_meta.append(meta), persons_vecs.append(vec)
             carried = prev_photos[pid]
             patch: dict = {}
@@ -780,6 +1003,19 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
                 removed))
         log.info("removed %d photos no longer in Drive", len(removed))
 
+    # A photo a killed run embedded (so its derivatives exist) that has left
+    # Drive — or become a byte-identical duplicate — before this resume. It is in
+    # no manifest and has no Firestore doc, so `removed` above cannot see it and
+    # nothing else ever would: sweep its bytes here, while the checkpoint still
+    # remembers its mimeType.
+    ckpt_orphans = [pid for pid in saved
+                    if pid not in photos_map and pid not in prev_photos and pid not in skipped_ids]
+    for pid in ckpt_orphans:
+        _remove_photo_blobs(blobs, cfg.event_id, pid, saved[pid].get("mimeType"))
+    if ckpt_orphans:
+        log.info("swept derivatives of %d checkpointed photo(s) no longer indexed",
+                 len(ckpt_orphans))
+
     faces = (np.stack([np.asarray(v, np.float32) for v in faces_vecs])
              if faces_vecs else np.zeros((0, face_dim), np.float32))
     persons = (np.stack([np.asarray(v, np.float32) for v in persons_vecs])
@@ -792,6 +1028,9 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
         "duplicates": dup_map,
     }
     _write_store(blobs, cfg.event_id, manifest, faces, persons)
+    # Only now: the live store holds every checkpointed photo. Cleared before the
+    # Firestore tail below so a failure there cannot resurrect a stale checkpoint.
+    ckpt.clear()
 
     # The gallery's club/tag menus. Best-effort: the store is already written, and
     # a failed write only leaves the menus at the previous run's counts.
@@ -815,6 +1054,8 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
     summary = {"eventId": cfg.event_id, "photoCount": len(photos_map),
                "faces": len(faces_meta), "persons": len(persons_meta),
                "embedded": embedded, "reused": reused, "skipped": skipped,
+               # Of `embedded`, how many came from a killed run's checkpoint.
+               "resumed": resumed,
                "removed": len(removed), "duplicates": dup_count,
                "modelVersion": model_version,
                # Firestore merges the indexState map field-wise, so the last

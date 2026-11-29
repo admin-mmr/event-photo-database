@@ -146,7 +146,8 @@
   ever look at it again. Measured 2026-08-05: **3,663 objects / 7.44 GiB**, all in
   two events, every one a byte-identical duplicate that lost canonical status in a
   past run (its bytes still exist under the canonical photoId).
-  - **Four conditions gate a delete** — absent from the manifest's `photos`,
+  - **Four conditions gate a delete** — absent from the manifest's `photos`
+    (and from the indexer's resume checkpoint),
     **no Firestore `photos/<id>` doc** (the decisive one: `download.ts` reads that
     doc before signing, so a doc means the bytes are still reachable), event not
     mid-index, and object older than `MIN_AGE_HOURS` (24).
@@ -471,8 +472,8 @@
     only because the md5 claim, not the listing, is the authoritative duplicate
     check — keep it that way.
 - **Still unsolved at this scale** (post-event work, see ROADMAP): the indexer
-  writes its store only at the end (24h task timeout ≈ 180k NEW photos per run);
-  the matcher scores every crop per search (~10–15 s at 500k photos in one
+  holds and rewrites the WHOLE store each run (memory scales with the event;
+  a killed run now resumes from its checkpoint instead of starting over); the matcher scores every crop per search (~10–15 s at 500k photos in one
   event); each upload batch lists the whole event in Drive for its duplicate
   check; the gallery waits on Drive. The real fix is to build the gallery from
   the staged GCS bytes and make Drive the archive.
@@ -887,11 +888,45 @@
 
 - One Cloud Run Job execution = one event. Per-event vectors live as flat
   `.npy` files in the derivatives bucket; the matcher does in-memory cosine.
-- The store/manifest are written only at the END of a run, so a killed run makes
-  no progress. Large events (~1600 photos, CPU) need enough memory (8 GiB),
-  modest `INDEX_CONCURRENCY` (≈4 to avoid OOM), and the Drive-token refresh on
-  401 (the access token expires ~1h mid-run). Follow-up worth doing:
-  incremental checkpointing so interrupted runs persist progress.
+- The live store/manifest are still written only at the END of a run, but a
+  killed run no longer loses its work: it **checkpoints** (below). Large events
+  need enough memory, a modest `INDEX_CONCURRENCY`, and the Drive-token refresh
+  on 401 (the access token expires ~1h mid-run).
+
+## Indexer checkpoints — a killed run resumes, it does not start over
+
+- **Every `CHECKPOINT_SEC` (300s) `run()` appends what it has embedded since the
+  last checkpoint to `<eventId>/index-checkpoint/`** (`Checkpoint` in
+  `indexer/job.py`), and the next run takes those photos from there instead of
+  re-downloading and re-embedding them. Before this, a task timeout / OOM /
+  preemption made ZERO progress and the retry hit the same wall from photo one —
+  the ceiling that capped a run at ~180k new photos (24h timeout) and the one
+  that made the 2h Azure replica timeout dangerous (ROADMAP §5.1). Keep these:
+  - **A separate prefix, never `embeddings/`.** The matcher reloads whenever the
+    live manifest changes and briefly holds two copies while it does; writing
+    progress into the live store would force a reload of a growing event every
+    few minutes. The live manifest stays end-of-run only.
+  - **Write order: `seg-<id>.npz`, then `seg-<id>.json`, then `index.json`.** A
+    segment is reachable only via the index, so a run killed mid-checkpoint
+    leaves unlisted garbage, never a half-read segment. Clearing removes the
+    index FIRST for the same reason. Segments are append-only: rewriting one
+    cumulative file would cost ~23 KB × every photo so far, every 5 minutes.
+  - **Resume is md5-gated** (a photo replaced since is re-embedded; no md5 →
+    never resumed) and **model-version-gated**; a checkpoint not written for
+    `CHECKPOINT_MAX_AGE_SEC` (7 days) is discarded, because code can change
+    without a version bump. `FORCE_REINDEX` does NOT skip it — force discards
+    the previous *manifest*, and checkpoint rows are fresh embeddings under the
+    same model, which a force run killed at hour 20 needs to keep.
+  - **Every checkpoint failure is non-fatal** (a failed write or unreadable
+    segment just costs re-embedding those photos). `INDEX_CHECKPOINT=0` turns
+    it off entirely.
+  - **Cleared right after `_write_store`**, before the Firestore tail.
+  - **A checkpointed photo's derivatives exist while it is in no manifest and
+    has no Firestore doc** — exactly what a stranded one looks like. So
+    `sweep-stranded-derivatives.sh` counts checkpoint photoIds as live (and
+    skips an event whose checkpoint it cannot read), and the resuming run itself
+    sweeps the bytes of a checkpointed photo that has since left Drive (nothing
+    else ever could).
 
 ## "Indexing…" forever — a stuck event is a REPORTING bug, not a slow run
 

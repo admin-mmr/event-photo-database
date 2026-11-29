@@ -1,6 +1,8 @@
 # ROADMAP.md — the one live list of outstanding work
 
-**Written 2026-08-06 · re-verified 2026-09-26 against `main`.** This file replaces
+**Written 2026-08-06 · re-verified 2026-09-26 against `main` · §3 updated
+2026-11-29 (checkpointing done, big-event items added; the rest NOT re-verified
+since 2026-09-26).** This file replaces
 `GAS_MIGRATION_DEV_PLAN.md` §4A as the single consolidated roadmap. Every line
 below was checked against the running system (Cloud Run services + schedulers,
 deployed env vars, GCS manifests, the code) rather than copied from a plan's own
@@ -118,10 +120,28 @@ first; Phases 1–4 stay blocked until the gate passes.
 | **Stranded-derivative backlog** | `infra/scripts/sweep-stranded-derivatives.sh` | Measured 2026-08-05: 3,663 objects / 7.44 GiB across two events, all byte-identical duplicates that lost canonical status. The indexer sweeps *new* departures now (#71) but nothing will ever look at the backlog. Re-run the dry run before applying — the figure is from 2026-08-05 and the bucket has since been put on Autoclass with an Archive floor, so both the object set and what deleting it saves have moved. |
 | ~~Billing export not enabled~~ | GCP billing → BigQuery | **Done** — verified 2026-09-26: `billing_export` (detailed + standard, day-partitioned) and a FOCUS export exist, so cost questions are now answerable from the CLI. `billing-analysis/GCP_COST_REPORT_2026.md` is the older hand-built snapshot. |
 | **image-convert service is not deployed** | `cloud-run/` + `api/src/services/imageConvertClient.ts` | Still true 2026-09-26: only `event-photo-api`, `matcher` and `outfit-tagger` run. So non-JPEG managed-folder entries always take the shortcut fallback. Decide: deploy it, or delete the client and the `cloud-run/` tree. |
-| **Indexer incremental checkpointing** | `indexer/job.py` | The store + manifest are written only at the END of a run, so a killed run makes zero progress. The largest event measures **55.6 min** (6,914 photos, 8 vCPU); this is the one structural gap left in the indexer, and it is also **the cleanest way out of the Azure blocker in §5.1** — worth doing on GCP either way. |
+| ~~Indexer incremental checkpointing~~ | `indexer/job.py` `Checkpoint` | **Done 2026-11-29** — a run appends its progress to `<event>/index-checkpoint/` every 5 min and a killed run's retry resumes from it; the live store is still end-of-run only, so the matcher is unaffected. Invariants in `CLAUDE.md` ("Indexer checkpoints"). Not yet exercised against a real killed run in production. |
 | **Email templates are EN-only** | `api/src/services/emailTemplates.ts` | The web app is fully bilingual (EN · 中文); the transactional + digest emails are not. |
 | **Minor/guardian attestation wording** | `routes/findme.ts`, `FindMe.tsx` | Gate is enforced server-side; the wording is still pending legal review (PRD D8 / M5.6). Not an engineering task. |
 | **Persistent selfie enrollment (PRD D7)** | — | Never built. Reusing a *past upload* covers most of the convenience; a persistent `face_enrollments` store does not exist. Decide whether D7 is still wanted before building it. |
+
+### 3.1 Big-event scale — what the NYC Marathon (2026-11-01) left open
+
+Added 2026-11-29 from `CLAUDE.md` ("Big events … what bounds throughput"), which
+has the measurements. Bounded by Google Drive's 750 GB/day per-account cap
+before anything in GCP; `event-scale.sh up|down` holds the temporary knobs.
+
+- **The indexer holds and rewrites the whole store every run** — memory scales
+  with the event's total photos, not the new ones (32 GiB is sized for 100k+).
+  Checkpointing (above) removed the zero-progress failure, not this.
+- **The matcher scores every crop per search** — ~10–15 s at 500k photos in one
+  event.
+- **Each upload batch lists the whole event in Drive** for its duplicate check.
+- **The gallery waits on Drive.** The structural fix named in `CLAUDE.md` is to
+  build the gallery from the staged GCS bytes and make Drive the archive.
+- **Managed-folder rebuild for the NYC event is still owed** from `/admin`
+  (managed folders were turned off for the event and `event-scale.sh down` ran
+  2026-11-08).
 
 ---
 
@@ -301,9 +321,11 @@ GiB-seconds. Do not let a cost argument decide this one.
 
 Three ways out, best first:
 
-1. **Land incremental checkpointing first** (§3). It converts a timeout from
-   "zero progress, forever" into "resume", which defuses the whole question and is
-   worth doing on GCP regardless.
+1. **~~Land incremental checkpointing first~~ (§3) — done 2026-11-29.** A timeout
+   is now "resume", not "zero progress, forever". What it does NOT fix: each
+   retry still re-lists Drive and rewrites the whole store at the end, so keep
+   `--replica-retry-limit` above 1 and size memory for the full event. Option 2
+   below is still worth pairing with it.
 2. **`INDEX_CONCURRENCY=4` at 4 vCPU / 8 GiB** — a previously proven GCP pairing,
    not a guess — *and* raise `--replica-timeout` well past 2 h (verify the
    Consumption plan's actual ceiling; don't assume 7200 is the max).
