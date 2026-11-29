@@ -116,6 +116,33 @@
   ./cloud-webapp/infra/scripts/provision-derivatives-storage-class.sh mmr-data-pipeline
   ```
 
+- **Soft delete is OFF on the derivatives bucket, ON for staging.** GCS's 7-day
+  default bills a deleted object as Standard for a week, and the derivatives
+  bucket is rewritten constantly (each index run replaces ~1 GiB of embeddings,
+  the sweeps delete stranded originals): after the NYC Marathon it held 242 GiB
+  soft-deleted against 338 GiB live. Everything there regenerates from Drive.
+  Staging keeps it — a staged object can be the only copy of a photo. Record:
+
+  ```bash
+  ./cloud-webapp/infra/scripts/provision-derivatives-soft-delete.sh mmr-data-pipeline
+  ```
+
+- **Artifact Registry keeps the newest 5 versions per image** and deletes the
+  rest after 30 days (it had grown to 11.1 GiB with no policy). A Cloud Run job
+  pulls its image on every execution, so the script refuses to apply if an
+  in-use image would fall outside the keep window:
+
+  ```bash
+  ./cloud-webapp/infra/scripts/provision-artifact-cleanup.sh mmr-data-pipeline
+  ```
+
+- **Check spend in BigQuery, not by estimate.** The billing export is live:
+  `mmr-data-pipeline.billing_export.gcp_billing_export_v1_01D3C2_F2FE89_551428`
+  (net = `cost` + `SUM(credits.amount)`; the `_resource_v1_` table names the
+  bucket/service per line). The Cloud Run free tier is ONE monthly pool shared by
+  services and jobs, so a big event exhausts it and every later day that month
+  bills at full rate, then it resets on the 1st.
+
 ## Stranded derivatives — the indexer sweeps them now; a script cleans the backlog
 
 - **Every photo owns three objects** (`photos/{orig,web,thumb}/<photoId>`), and
