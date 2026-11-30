@@ -128,6 +128,51 @@ describe('mintDwdToken (gcp)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2); // inside the margin → not reused
   });
 
+  it('currentDwdToken keeps a fresh held token and swaps an expiring one for a new mint', async () => {
+    h.request.mockResolvedValue({ data: { signedJwt: 'S' } });
+    let n = 0;
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      // First token is inside the 5-min margin; later ones are good for an hour.
+      json: async () => ({ access_token: `T${++n}`, expires_in: n === 1 ? 4 * 60 : 3600 }),
+      text: async () => '',
+    })) as unknown as typeof fetch;
+    const { mintDwdToken, currentDwdToken } = await load({});
+
+    const held = await mintDwdToken({ scope: 'scope-a', subject: 'u@x.org' });
+    expect(held).toBe('T1');
+    // The 2026-11-29 failure: a caller held T1 for a whole rebuild. Now the
+    // send path trades it for a live token of the same identity...
+    const live = await currentDwdToken(held);
+    expect(live).toBe('T2');
+    // ...and keeps using that one while it is fresh.
+    expect(await currentDwdToken(held)).toBe('T2');
+    expect(await currentDwdToken(live)).toBe('T2');
+    expect(n).toBe(2);
+  });
+
+  it('currentDwdToken leaves a token it did not mint untouched', async () => {
+    const { currentDwdToken, invalidateDwdToken } = await load({});
+    expect(await currentDwdToken('someone-elses')).toBe('someone-elses');
+    expect(invalidateDwdToken('someone-elses')).toBe(false);
+  });
+
+  it('invalidateDwdToken forces a re-mint even for a token the cache thought was fresh', async () => {
+    h.request.mockResolvedValue({ data: { signedJwt: 'S' } });
+    let n = 0;
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ access_token: `T${++n}`, expires_in: 3600 }),
+      text: async () => '',
+    })) as unknown as typeof fetch;
+    const { mintDwdToken, currentDwdToken, invalidateDwdToken } = await load({});
+
+    const t = await mintDwdToken({ scope: 'scope-a', subject: 'u@x.org' });
+    expect(await currentDwdToken(t)).toBe('T1');
+    expect(invalidateDwdToken(t)).toBe(true);
+    expect(await currentDwdToken(t)).toBe('T2');
+  });
+
   it('throws with the upstream status on a failed exchange', async () => {
     h.request.mockResolvedValue({ data: { signedJwt: 'S' } });
     globalThis.fetch = vi.fn(async () => ({
