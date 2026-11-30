@@ -141,6 +141,7 @@ export interface DwdTokenOptions {
  */
 export async function mintDwdToken(opts: DwdTokenOptions): Promise<string> {
   const sa = opts.sa ?? env.DWD_SA;
+  pruneIssued();
   const key = `${sa}|${opts.subject}|${opts.scope}`;
   const hit = dwdCache.get(key);
   if (hit && Date.now() < hit.expiresAt - TOKEN_REFRESH_MARGIN_MS) return hit.token;
@@ -166,7 +167,56 @@ export async function mintDwdToken(opts: DwdTokenOptions): Promise<string> {
   }
   const json = (await res.json()) as { access_token: string; expires_in: number };
   dwdCache.set(key, { token: json.access_token, expiresAt: Date.now() + json.expires_in * 1000 });
+  issued.set(json.access_token, { opts: { ...opts, sa }, issuedAt: Date.now() });
   return json.access_token;
+}
+
+/**
+ * Every DWD token this process minted, with the options that minted it, so a
+ * token a caller is still holding can be traced back and replaced.
+ *
+ * Why: callers mint a token once and pass it through a whole operation (a
+ * managed-folder rebuild hands one token to every Drive call it makes). The
+ * cache hands out a token with as little as TOKEN_REFRESH_MARGIN_MS left, and a
+ * big event's rebuild runs up to the 30-min request ceiling, so the token can
+ * expire mid-operation: on 2026-11-29 the NYC Marathon's rebuild died with
+ * "Drive walk 401" in both the Photos and Videos+Albums batches.
+ * driveFetch now runs every Bearer token through `currentDwdToken` first.
+ */
+const issued = new Map<string, { opts: DwdTokenOptions; issuedAt: number }>();
+
+/** Forget tokens older than any request can still be holding (tokens live 1h,
+ *  requests at most 30 min — 3h is generous). Keeps the map bounded. */
+const ISSUED_TTL_MS = 3 * 60 * 60_000;
+function pruneIssued(): void {
+  const cutoff = Date.now() - ISSUED_TTL_MS;
+  for (const [token, rec] of issued) if (rec.issuedAt < cutoff) issued.delete(token);
+}
+
+/**
+ * The token to actually send in place of `token`. For a DWD token this process
+ * minted, it is the live cached token for the same SA/subject/scope — the same
+ * one when it is still fresh, or a newly minted one when it is about to expire
+ * or has been superseded. Any other token (one this process did not mint) is
+ * returned unchanged.
+ */
+export async function currentDwdToken(token: string): Promise<string> {
+  const rec = issued.get(token);
+  return rec ? mintDwdToken(rec.opts) : token;
+}
+
+/**
+ * Drop `token` from the cache after an upstream 401, so the next
+ * `currentDwdToken` mints a fresh one even if the cache thought it was still
+ * good. Returns false for a token this process did not mint (nothing to refresh).
+ */
+export function invalidateDwdToken(token: string): boolean {
+  const rec = issued.get(token);
+  if (!rec) return false;
+  const { sa, subject, scope } = rec.opts;
+  const key = `${sa}|${subject}|${scope}`;
+  if (dwdCache.get(key)?.token === token) dwdCache.delete(key);
+  return true;
 }
 
 /**
@@ -193,4 +243,5 @@ export function __resetForTests(): void {
   _auth = null;
   _saKey = undefined;
   dwdCache.clear();
+  issued.clear();
 }

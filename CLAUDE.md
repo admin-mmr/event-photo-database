@@ -851,6 +851,19 @@
   with nothing queued is a single-query no-op, so the 2-min tick is ~free while
   idle (respects the zero-idle-cost policy). Single-event rebuilds still run
   synchronously.
+  - **A claim's lease must outlive the request timeout** (`LEASE_MS` = 1800s +
+    5 min). One event's rebuild runs 10–30 min on a big event, and both the
+    scheduler (direct to run.app) and a Hosting-cut browser drain keep running on
+    Cloud Run until 1800s. The lease used to be 2 min, so every tick re-claimed an
+    event still being rebuilt: on 2026-11-29 that stacked copies of one event's
+    rebuild (each slowing the rest via the Drive pacing gate, and racing to make
+    duplicate managed folders) and 28 drains in 4h died at the ceiling. A claim
+    counts its attempts and fails after `MAX_ATTEMPTS` (3) instead of looping.
+  - **A long Drive operation outlives its token.** Callers mint one token and pass
+    it to every call; the cache can hand out one with 5 min left. `driveFetch`
+    sends the live token for the same identity (`currentDwdToken`) and retries a
+    401 once with a fresh one — that is what killed the NYC Marathon's rebuild
+    ("Drive walk 401"). Keep Drive calls on `driveFetch`.
   - **The drain query needs a composite index** on `folderRebuildBatches`
     (`status` ASC + `createdAt` ASC — `oldestRunningBatch`); it lives in
     `infra/firestore.indexes.json`. It was missing at first cutover and the drain

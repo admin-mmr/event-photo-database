@@ -25,10 +25,16 @@
  *      userRateLimitExceeded. After the last retry the raw response is returned
  *      so the caller's existing error handling still runs.
  *
+ *   3. FRESH TOKEN — a caller often mints one token and reuses it for a whole
+ *      long operation, which can outlive the token. Each attempt sends the live
+ *      token for the same identity (`currentDwdToken`), and a 401 invalidates
+ *      it and retries once with a freshly minted one.
+ *
  * Tunables (env): DRIVE_MIN_INTERVAL_MS, DRIVE_MAX_RETRIES, DRIVE_BACKOFF_CAP_MS.
  */
 
 import { logger } from '../lib/logger.js';
+import { currentDwdToken, invalidateDwdToken } from '../lib/googleCredentials.js';
 
 const MIN_INTERVAL_MS = Math.max(0, Number(process.env.DRIVE_MIN_INTERVAL_MS ?? 120));
 const MAX_RETRIES = Math.max(0, Number(process.env.DRIVE_MAX_RETRIES ?? 6));
@@ -92,17 +98,28 @@ export async function driveFetch(
   init: RequestInit,
   ctx = 'drive',
 ): Promise<Response> {
+  let reauthed = false;
   for (let attempt = 0; ; attempt++) {
     await reserveSlot();
 
+    const sent = await withCurrentToken(init);
     let res: Response;
     try {
-      res = await fetch(url, init);
+      res = await fetch(url, sent.init);
     } catch (err) {
       if (attempt >= MAX_RETRIES) throw err;
       const delay = retryDelayMs(attempt, null);
       logger.warn({ ctx, attempt, delay, err: String(err) }, 'drive fetch network error; backing off');
       await sleep(delay);
+      continue;
+    }
+
+    // An expired/revoked token: refresh once and retry. A second 401 is real
+    // (e.g. DWD revoked) and goes back to the caller like any other error.
+    if (res.status === 401 && !reauthed && sent.token && invalidateDwdToken(sent.token)) {
+      reauthed = true;
+      logger.warn({ ctx, attempt }, 'drive 401; retrying with a fresh token');
+      attempt--; // a re-auth is not a throttling retry
       continue;
     }
 
@@ -117,4 +134,30 @@ export async function driveFetch(
     logger.warn({ ctx, status: res.status, attempt, delay }, 'drive throttled; backing off');
     await sleep(delay);
   }
+}
+
+/** `init` with its Bearer token swapped for the live one (see FRESH TOKEN
+ *  above), plus the token actually sent so a 401 can invalidate it. `init` is
+ *  returned as-is when the token is already live, and otherwise rebuilt in the
+ *  same header shape the caller used (plain object, array or Headers). */
+async function withCurrentToken(init: RequestInit): Promise<{ init: RequestInit; token: string | null }> {
+  const m = /^Bearer\s+(.+)$/i.exec(new Headers(init.headers).get('authorization') ?? '');
+  if (!m) return { init, token: null };
+  const held = m[1]!;
+  const token = await currentDwdToken(held);
+  if (token === held) return { init, token };
+  const value = `Bearer ${token}`;
+  const h = init.headers;
+  let headers: RequestInit['headers'];
+  if (h instanceof Headers) {
+    headers = new Headers(h);
+    headers.set('authorization', value);
+  } else if (Array.isArray(h)) {
+    headers = (h as Array<[string, string]>).map(([k, v]) => [k, k.toLowerCase() === 'authorization' ? value : v]);
+  } else {
+    headers = Object.fromEntries(
+      Object.entries(h ?? {}).map(([k, v]) => [k, k.toLowerCase() === 'authorization' ? value : v]),
+    );
+  }
+  return { init: { ...init, headers }, token };
 }

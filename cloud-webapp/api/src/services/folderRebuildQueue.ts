@@ -3,7 +3,7 @@
  * managed-folder rebuilds.
  *
  * Why a queue instead of running inline: the api is fronted by Firebase Hosting
- * (60s rewrite cap) and Cloud Run with `--timeout=60`, and runs scale-to-zero
+ * (60s rewrite cap), and runs scale-to-zero
  * with CPU only during requests — so a single request can neither run a
  * Drive-heavy "rebuild every event" loop to completion (it 502s at 60s) nor do
  * background work after responding (CPU is throttled once the response is sent).
@@ -68,6 +68,16 @@ export interface StepProgress {
   error?: string;
   /** When the current attempt was claimed — used for stale-lease reclaim. */
   startedAt?: string;
+  /** How many times this step has been claimed (first claim = 1). */
+  attempts?: number;
+}
+
+/** An event claimed by a drain and not yet recorded. `attempts` counts claims
+ *  (first = 1); absent on entries written before it existed, read as 1. */
+export interface InFlight {
+  eventId: string;
+  startedAt: string;
+  attempts?: number;
 }
 
 export interface RebuildBatch {
@@ -78,10 +88,10 @@ export interface RebuildBatch {
   /** Event IDs not yet claimed. */
   pending: string[];
   /** Events claimed by a drain but not yet finished, with the claim time. A
-   *  drain that dies mid-event (e.g. the request 502s at the 60s cap) leaves its
-   *  event here; once the lease expires another drain reclaims it instead of the
-   *  event being lost — which used to strand a batch at "0 done, 0 failed". */
-  inProgress?: Array<{ eventId: string; startedAt: string }>;
+   *  drain that dies mid-event (killed at the request timeout, or crashed) leaves
+   *  its event here; once LEASE_MS expires another drain reclaims it instead of
+   *  the event being lost — which used to strand a batch at "0 done, 0 failed". */
+  inProgress?: InFlight[];
   /** Event IDs rebuilt successfully. */
   done: string[];
   /** Event IDs that failed, with the error message. */
@@ -105,17 +115,31 @@ const COLLECTION = 'folderRebuildBatches';
  *  headroom; leftover events roll to the next scheduler tick. */
 const DRAIN_BUDGET_MS = 40_000;
 
-/** A step left 'running' longer than this (its drain died mid-step) is treated
- *  as abandoned and re-claimable. Every step is idempotent, so re-running just
- *  resumes — already-represented sources are skipped. */
-const STEP_LEASE_MS = 90_000;
+/** The api's Cloud Run request timeout (deploy-api.sh / deploy-api.yml assert
+ *  1800s). This, not Hosting's 60s, is how long a drain can really live: the
+ *  scheduler calls run.app directly, and even a browser drain that Hosting cuts
+ *  off at 60s keeps running on Cloud Run until it finishes or hits this. */
+const REQUEST_TIMEOUT_MS = 1_800_000;
 
-/** An event claimed by a drain that then died (its request 502'd at the 60s cap,
- *  or a transient network drop) is considered abandoned after this and becomes
- *  re-claimable. The per-event rebuilds are idempotent (already-represented
- *  sources are skipped), so a reclaim just resumes. Comfortably above the 60s
- *  request cap so a still-running event is never reclaimed out from under itself. */
-const EVENT_LEASE_MS = 120_000;
+/** How long a claimed event or step belongs to its drain before another drain
+ *  may take it over. It MUST exceed REQUEST_TIMEOUT_MS: only then is the
+ *  original drain provably dead when its work is reclaimed.
+ *
+ *  It used to be 2 min (events) / 90s (steps), written for a 60s request cap.
+ *  But one event's rebuild runs 10–30 min on a big event, so every 2-min
+ *  scheduler tick "reclaimed" an event that was still being rebuilt and started
+ *  another copy of it. On 2026-11-29 that stacked rebuilds of one event on top
+ *  of each other (each slowing the rest through the shared Drive pacing gate),
+ *  28 drains in 4h died at the 1800s ceiling, and parallel rebuilds of one event
+ *  are what race to create duplicate managed folders. The cost of the long
+ *  lease: a drain that genuinely crashes holds its event ~35 min before the
+ *  next drain picks it up. Rebuilds are idempotent, so the retry just resumes. */
+export const LEASE_MS = REQUEST_TIMEOUT_MS + 5 * 60_000;
+
+/** Claims allowed per event/step. A rebuild that never finishes inside the
+ *  request timeout would otherwise be reclaimed and killed forever, holding its
+ *  batch open; after this many claims it is recorded as failed instead. */
+export const MAX_ATTEMPTS = 3;
 
 const now = (): string => new Date().toISOString();
 
@@ -220,34 +244,58 @@ async function oldestRunningBatch(): Promise<RebuildBatch | null> {
  *  otherwise pops the next pending event. Returns the claimed event id, or null
  *  if nothing is runnable right now. */
 async function claimNext(id: string): Promise<string | null> {
-  return firestore().runTransaction(async (tx) => {
+  const { claimed, abandoned } = await firestore().runTransaction(async (tx) => {
     const snap = await tx.get(batchRef(id));
-    if (!snap.exists) return null;
+    if (!snap.exists) return { claimed: null, abandoned: [] as InFlight[] };
     const pending = (snap.get('pending') as string[] | undefined) ?? [];
-    const inProgress = (snap.get('inProgress') as Array<{ eventId: string; startedAt: string }> | undefined) ?? [];
+    const failed = (snap.get('failed') as Array<{ eventId: string; error: string }> | undefined) ?? [];
+    let inProgress = (snap.get('inProgress') as InFlight[] | undefined) ?? [];
     const nowTs = now();
     const nowMs = Date.now();
+    const isStale = (e: InFlight) => nowMs - Date.parse(e.startedAt) > LEASE_MS;
+    // One write per transaction: everything below accumulates into this patch.
+    const patch: Record<string, unknown> = { updatedAt: nowTs };
 
-    // 1) Reclaim the first abandoned in-flight event (lease expired), re-stamping it.
-    const staleIdx = inProgress.findIndex((e) => nowMs - Date.parse(e.startedAt) > EVENT_LEASE_MS);
-    if (staleIdx !== -1) {
-      const reclaimed = inProgress[staleIdx]!.eventId;
-      const updated = inProgress.map((e, i) => (i === staleIdx ? { eventId: e.eventId, startedAt: nowTs } : e));
-      tx.update(batchRef(id), { inProgress: updated, updatedAt: nowTs });
-      return reclaimed;
+    // 0) An abandoned event that has used up its attempts is recorded as failed
+    //    rather than reclaimed — it would only be killed at the ceiling again.
+    const abandoned = inProgress.filter((e) => isStale(e) && (e.attempts ?? 1) >= MAX_ATTEMPTS);
+    if (abandoned.length > 0) {
+      inProgress = inProgress.filter((e) => !abandoned.includes(e));
+      patch.inProgress = inProgress;
+      patch.failed = [
+        ...failed,
+        ...abandoned
+          .filter((e) => !failed.some((f) => f.eventId === e.eventId))
+          .map((e) => ({
+            eventId: e.eventId,
+            error: `abandoned after ${e.attempts ?? 1} attempts: each drain died before the rebuild finished`,
+          })),
+      ];
     }
 
-    // 2) Otherwise claim the next pending event and move it to in-flight.
-    if (pending.length === 0) return null;
-    const [next, ...rest] = pending;
-    if (!next) return null;
-    tx.update(batchRef(id), {
-      pending: rest,
-      inProgress: [...inProgress, { eventId: next, startedAt: nowTs }],
-      updatedAt: nowTs,
-    });
-    return next;
+    let claimed: string | null = null;
+    const staleIdx = inProgress.findIndex(isStale);
+    if (staleIdx !== -1) {
+      // 1) Reclaim the first abandoned in-flight event (lease expired), re-stamping it.
+      claimed = inProgress[staleIdx]!.eventId;
+      patch.inProgress = inProgress.map((e, i) =>
+        i === staleIdx ? { eventId: e.eventId, startedAt: nowTs, attempts: (e.attempts ?? 1) + 1 } : e,
+      );
+    } else if (pending.length > 0) {
+      // 2) Otherwise claim the next pending event and move it to in-flight.
+      const [next, ...rest] = pending;
+      claimed = next!;
+      patch.pending = rest;
+      patch.inProgress = [...inProgress, { eventId: claimed, startedAt: nowTs, attempts: 1 }];
+    }
+
+    if (claimed !== null || abandoned.length > 0) tx.update(batchRef(id), patch);
+    return { claimed, abandoned };
   });
+  for (const e of abandoned) {
+    logger.warn({ batchId: id, eventId: e.eventId, attempts: e.attempts ?? 1 }, 'rebuild event abandoned');
+  }
+  return claimed;
 }
 
 /** Record a finished event against the batch and drop it from the in-flight
@@ -257,7 +305,7 @@ async function recordResult(id: string, eventId: string, error: string | null): 
   await firestore().runTransaction(async (tx) => {
     const snap = await tx.get(batchRef(id));
     if (!snap.exists) return;
-    const inProgress = (snap.get('inProgress') as Array<{ eventId: string; startedAt: string }> | undefined) ?? [];
+    const inProgress = (snap.get('inProgress') as InFlight[] | undefined) ?? [];
     const done = (snap.get('done') as string[] | undefined) ?? [];
     const failed = (snap.get('failed') as Array<{ eventId: string; error: string }> | undefined) ?? [];
     const remainingInFlight = inProgress.filter((e) => e.eventId !== eventId);
@@ -299,19 +347,30 @@ async function claimNextStep(id: string): Promise<StepKey | null> {
   return firestore().runTransaction(async (tx) => {
     const snap = await tx.get(batchRef(id));
     if (!snap.exists) return null;
-    const steps = (snap.get('steps') as StepProgress[] | undefined) ?? [];
     const nowMs = Date.now();
-    const idx = steps.findIndex(
-      (s) =>
-        s.status === 'pending' ||
-        (s.status === 'running' && s.startedAt != null && nowMs - Date.parse(s.startedAt) > STEP_LEASE_MS),
-    );
-    if (idx === -1) return null;
-    const updated = steps.map((s, i) =>
-      i === idx ? { ...s, status: 'running' as StepStatus, startedAt: now() } : s,
-    );
-    tx.update(batchRef(id), { steps: updated, updatedAt: now() });
-    return steps[idx]!.key;
+    const isStale = (s: StepProgress) =>
+      s.status === 'running' && s.startedAt != null && nowMs - Date.parse(s.startedAt) > LEASE_MS;
+    // A stale step that has used up its attempts fails instead of being re-run
+    // (see MAX_ATTEMPTS); it is folded into the same single write as the claim.
+    let changed = false;
+    const steps = ((snap.get('steps') as StepProgress[] | undefined) ?? []).map((s) => {
+      if (!isStale(s) || (s.attempts ?? 1) < MAX_ATTEMPTS) return s;
+      changed = true;
+      return {
+        ...s,
+        status: 'failed' as StepStatus,
+        error: `abandoned after ${s.attempts ?? 1} attempts: each drain died before the step finished`,
+      };
+    });
+    const idx = steps.findIndex((s) => s.status === 'pending' || isStale(s));
+    if (idx !== -1) {
+      changed = true;
+      const s = steps[idx]!;
+      const attempts = s.status === 'pending' ? 1 : (s.attempts ?? 1) + 1;
+      steps[idx] = { ...s, status: 'running', startedAt: now(), attempts };
+    }
+    if (changed) tx.update(batchRef(id), { steps, updatedAt: now() });
+    return idx === -1 ? null : steps[idx]!.key;
   });
 }
 

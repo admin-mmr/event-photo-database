@@ -14,6 +14,8 @@ const state = vi.hoisted(() => {
     rebuilt: [] as string[],
     failOn: new Set<string>(),
     publicRefreshed: 0,
+    onRebuild: null as null | (() => void),
+    seenAttempts: [] as number[],
     clone: <T>(o: T): T => JSON.parse(JSON.stringify(o)) as T,
     applyUpdate(cur: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> {
       const out: Record<string, unknown> = { ...cur };
@@ -60,6 +62,7 @@ vi.mock('../src/services/specialFoldersService.js', () => ({
     return { ok: true, scopesProcessed: 2, foldersTouched: 2, shortcutsCreated: 9, shortcutsExisting: 0, filesScanned: 9, warnings: [] };
   },
   rebuildAllSpecialFoldersForEvent: async (id: string) => {
+    state.onRebuild?.();
     if (state.failOn.has(id)) throw new Error(`boom ${id}`);
     state.rebuilt.push(id);
     return { photos: { ok: true, message: '' }, scopes: [] };
@@ -135,6 +138,8 @@ describe('folderRebuildQueue', () => {
     state.rebuilt.length = 0;
     state.failOn.clear();
     state.publicRefreshed = 0;
+    state.onRebuild = null;
+    state.seenAttempts.length = 0;
   });
 
   it('drains an all-events batch to done and refreshes the public index once', async () => {
@@ -176,7 +181,7 @@ describe('folderRebuildQueue', () => {
     // Simulate a batch whose only event was claimed by a drain that then died:
     // it sits in `inProgress` with a stale timestamp, nothing in pending, and
     // nothing recorded — the bug that used to strand the bar at "0 done, 0 failed".
-    const stale = new Date(Date.now() - 5 * 60_000).toISOString();
+    const stale = new Date(Date.now() - q.LEASE_MS - 60_000).toISOString();
     state.docs.set('b1', {
       kind: 'videos-albums',
       status: 'running',
@@ -202,6 +207,86 @@ describe('folderRebuildQueue', () => {
     expect(batch?.done).toEqual(['e1']);
     expect(batch?.inProgress ?? []).toEqual([]);
     expect(state.rebuilt).toEqual(['e1']);
+  });
+
+  it('outlasts the request timeout: never reclaims an event a live drain may still be rebuilding', async () => {
+    // 2026-11-29: the lease was 2 min, a big event's rebuild runs 10-30 min,
+    // and every 2-min tick started another copy of the same event's rebuild.
+    expect(q.LEASE_MS).toBeGreaterThan(1_800_000);
+    const tenMinAgo = new Date(Date.now() - 10 * 60_000).toISOString();
+    state.docs.set('b1', {
+      kind: 'videos-albums',
+      status: 'running',
+      total: 2,
+      pending: [],
+      inProgress: [{ eventId: 'e1', startedAt: tenMinAgo, attempts: 1 }],
+      done: ['e0'],
+      failed: [],
+      refreshPublic: true,
+      createdBy: 'admin@x',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: tenMinAgo,
+    });
+
+    const summary = await q.drainRebuildQueue(60_000);
+    expect(summary.processed).toBe(0);
+    expect(summary.finished).toBe(false);
+    expect(state.rebuilt).toEqual([]);
+    expect((await q.getBatch('b1'))?.inProgress).toEqual([{ eventId: 'e1', startedAt: tenMinAgo, attempts: 1 }]);
+  });
+
+  it('counts reclaims and fails an event that keeps dying instead of reclaiming it forever', async () => {
+    const stale = new Date(Date.now() - q.LEASE_MS - 60_000).toISOString();
+    state.docs.set('b1', {
+      kind: 'videos-albums',
+      status: 'running',
+      total: 3,
+      pending: ['e3'],
+      inProgress: [
+        { eventId: 'e1', startedAt: stale, attempts: q.MAX_ATTEMPTS },
+        { eventId: 'e2', startedAt: stale, attempts: 1 },
+      ],
+      done: [],
+      failed: [],
+      refreshPublic: false,
+      createdBy: 'admin@x',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: stale,
+    });
+
+    const summary = await q.drainRebuildQueue(60_000);
+    expect(summary.finished).toBe(true);
+    // e1 is out of attempts: recorded failed, never rebuilt again. e2 is
+    // reclaimed (its 2nd attempt) and e3 claimed fresh.
+    expect(state.rebuilt).toEqual(['e2', 'e3']);
+    const batch = await q.getBatch('b1');
+    expect(batch?.status).toBe('done');
+    expect(batch?.done).toEqual(['e2', 'e3']);
+    expect(batch?.failed.map((f) => f.eventId)).toEqual(['e1']);
+    expect(batch?.failed[0]?.error).toContain(`abandoned after ${q.MAX_ATTEMPTS} attempts`);
+  });
+
+  it('stamps the attempt number on every claim (legacy entries count as one)', async () => {
+    const stale = new Date(Date.now() - q.LEASE_MS - 60_000).toISOString();
+    state.docs.set('b1', {
+      kind: 'videos-albums',
+      status: 'running',
+      total: 1,
+      pending: [],
+      inProgress: [{ eventId: 'e1', startedAt: stale }],
+      done: [],
+      failed: [],
+      refreshPublic: false,
+      createdBy: 'admin@x',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: stale,
+    });
+    state.onRebuild = () => {
+      const inFlight = state.docs.get('b1')?.inProgress as Array<{ attempts?: number }>;
+      state.seenAttempts.push(inFlight[0]?.attempts ?? -1);
+    };
+    await q.drainRebuildQueue(60_000);
+    expect(state.seenAttempts).toEqual([2]);
   });
 
   it('is a no-op when nothing is queued', async () => {
@@ -237,6 +322,32 @@ describe('folderRebuildQueue', () => {
     expect(state.rebuilt).toEqual(['photos:e1', 'videos:e1', 'albums:e1']);
     // The public step runs the index refresh exactly once.
     expect(state.publicRefreshed).toBe(1);
+  });
+
+  it('leaves a fresh running step alone and fails one that has used up its attempts', async () => {
+    const { id } = await q.enqueueFullRebuild('e1', { createdBy: 'admin@x' });
+    const doc = state.docs.get(id)!;
+    const stale = new Date(Date.now() - q.LEASE_MS - 60_000).toISOString();
+    const fresh = new Date(Date.now() - 10 * 60_000).toISOString();
+    doc.steps = (doc.steps as Array<Record<string, unknown>>).map((s) =>
+      s.key === 'count'
+        ? { ...s, status: 'done' }
+        : s.key === 'photos'
+          ? { ...s, status: 'running', startedAt: stale, attempts: q.MAX_ATTEMPTS }
+          : s.key === 'videos'
+            ? { ...s, status: 'running', startedAt: fresh, attempts: 1 }
+            : s,
+    );
+
+    await q.drainRebuildQueue(60_000);
+    const steps = (await q.getBatch(id))?.steps ?? [];
+    expect(steps.find((s) => s.key === 'photos')?.status).toBe('failed');
+    expect(steps.find((s) => s.key === 'photos')?.error).toContain('abandoned');
+    // The videos step is still within its lease: nobody started a second copy.
+    expect(steps.find((s) => s.key === 'videos')?.status).toBe('running');
+    expect(state.rebuilt).not.toContain('videos:e1');
+    expect(state.rebuilt).not.toContain('photos:e1');
+    expect(state.rebuilt).toContain('albums:e1');
   });
 
   it('marks a failed step but still finishes the full batch', async () => {
