@@ -638,3 +638,232 @@ def test_gallery_folders_write_failure_does_not_fail_the_run(env):
     fs.set_upload_folders = boom
     _run(drive, fs, blobs)
     assert fs.states[-1]["status"] == "done"
+
+
+# ── incremental checkpointing ────────────────────────────────────────────────
+# The store is written only at the END of a run, so before checkpoints a killed
+# run (task timeout, OOM) made zero progress and its retry started over from the
+# first photo. These pin the resume path and the ways it must NOT misfire.
+
+class Killed(BaseException):
+    """Stands in for the instance dying: not an Exception, so run()'s per-photo
+    `except Exception` cannot swallow it, exactly like a SIGKILL'd job."""
+
+
+def _three(tmp_path):
+    drive = FakeDrive({
+        "f1": drive_file("a.png", "md5-a", _png((200, 50, 50))),
+        "f2": drive_file("b.png", "md5-b", _png((50, 200, 50))),
+        "f3": drive_file("c.png", "md5-c", _png((50, 50, 200))),
+    })
+    fs = FakeFS(events={"ev1": {"driveFolderId": "folder123"}})
+    return drive, fs, BlobStore(str(tmp_path))
+
+
+def _run1(drive, fs, blobs, model_version=MODEL_V, force=False):
+    """Serial, so 'killed at photo N' is deterministic."""
+    return run(Config(event_id="ev1", force=force), drive, blobs, fs, fake_embed,
+               model_version=model_version, face_dim=DIM, person_dim=DIM, concurrency=1)
+
+
+def _kill_at(drive, file_id):
+    real = drive.download
+
+    def download(fid):
+        if fid == file_id:
+            raise Killed()
+        return real(fid)
+    drive.download = download
+    return real
+
+
+def _ckpt_index(blobs):
+    rel = "ev1/index-checkpoint/index.json"
+    return json.loads(blobs.read(rel)) if blobs.exists(rel) else None
+
+
+@pytest.fixture
+def ckpt_every_photo(monkeypatch):
+    import job
+    monkeypatch.setattr(job, "CHECKPOINT_SEC", 0)
+    monkeypatch.setattr(job, "CHECKPOINT_ENABLED", True)
+
+
+def _store(blobs):
+    manifest = json.loads(blobs.read(f"ev1/{EMB_DIR}/{MANIFEST}"))
+    vecs = {k: np.load(io.BytesIO(blobs.read(f"ev1/{EMB_DIR}/{f}"))) for k, f in FILES.items()}
+    return manifest, vecs
+
+
+def test_killed_run_resumes_instead_of_starting_over(tmp_path, ckpt_every_photo):
+    drive, fs, blobs = _three(tmp_path / "a")
+    real = _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs)
+    assert not blobs.exists(f"ev1/{EMB_DIR}/{MANIFEST}")  # no store: the old failure mode
+    assert _ckpt_index(blobs) and _ckpt_index(blobs)["modelVersion"] == MODEL_V
+
+    drive.download = real
+    drive.downloads.clear()
+    summary = _run1(drive, fs, blobs)
+    assert drive.downloads == ["f3"]  # f1, f2 came from the checkpoint
+    assert summary["resumed"] == 2 and summary["embedded"] == 3
+    assert set(fs.photos) == {"f1", "f2", "f3"}
+
+    # Byte-identical to an uninterrupted run — resuming must not change the store.
+    d2, fs2, b2 = _three(tmp_path / "b")
+    _run1(d2, fs2, b2)
+    (m1, v1), (m2, v2) = _store(blobs), _store(b2)
+    assert m1 == m2
+    for k in FILES:
+        np.testing.assert_array_equal(v1[k], v2[k])
+
+
+def test_checkpoint_is_cleared_once_the_store_is_written(tmp_path, ckpt_every_photo):
+    drive, fs, blobs = _three(tmp_path)
+    _run1(drive, fs, blobs)
+    assert _ckpt_index(blobs) is None
+    assert not list((tmp_path / "ev1" / "index-checkpoint").glob("seg-*"))
+
+
+def test_a_photo_changed_since_the_checkpoint_is_reembedded(tmp_path, ckpt_every_photo):
+    drive, fs, blobs = _three(tmp_path)
+    real = _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs)
+    drive.download = real
+    drive.files["f1"].update(md5Checksum="md5-a2", data=_png((10, 10, 10)))
+    drive.downloads.clear()
+    summary = _run1(drive, fs, blobs)
+    assert sorted(drive.downloads) == ["f1", "f3"]
+    assert summary["resumed"] == 1
+    manifest, _ = _store(blobs)
+    assert manifest["photos"]["f1"]["md5"] == "md5-a2"
+
+
+def test_checkpoint_from_another_model_version_is_discarded(tmp_path, ckpt_every_photo):
+    drive, fs, blobs = _three(tmp_path)
+    real = _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs, model_version="old-model@0")
+    drive.download = real
+    drive.downloads.clear()
+    summary = _run1(drive, fs, blobs)
+    assert sorted(drive.downloads) == ["f1", "f2", "f3"]
+    assert summary["resumed"] == 0
+    assert _ckpt_index(blobs) is None
+
+
+def test_a_stale_checkpoint_is_discarded(tmp_path, ckpt_every_photo, monkeypatch):
+    import job
+    drive, fs, blobs = _three(tmp_path)
+    real = _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs)
+    monkeypatch.setattr(job, "CHECKPOINT_MAX_AGE_SEC", -1)
+    drive.download = real
+    drive.downloads.clear()
+    assert _run1(drive, fs, blobs)["resumed"] == 0
+    assert sorted(drive.downloads) == ["f1", "f2", "f3"]
+
+
+def test_force_reindex_still_resumes_its_own_checkpoint(tmp_path, ckpt_every_photo):
+    """FORCE discards the previous MANIFEST; checkpoint rows were embedded fresh
+    under this model, and a force run killed at hour 20 must keep them."""
+    drive, fs, blobs = _three(tmp_path)
+    real = _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs, force=True)
+    drive.download = real
+    drive.downloads.clear()
+    assert _run1(drive, fs, blobs, force=True)["resumed"] == 2
+    assert drive.downloads == ["f3"]
+
+
+def test_an_unreadable_segment_only_costs_its_photos(tmp_path, ckpt_every_photo):
+    drive, fs, blobs = _three(tmp_path)
+    real = _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs)
+    first = _ckpt_index(blobs)["segments"][0]
+    (tmp_path / "ev1" / "index-checkpoint" / f"seg-{first}.npz").write_bytes(b"garbage")
+    drive.download = real
+    drive.downloads.clear()
+    summary = _run1(drive, fs, blobs)
+    assert summary["resumed"] == 1 and len(drive.downloads) == 2
+    assert set(_store(blobs)[0]["photos"]) == {"f1", "f2", "f3"}
+
+
+def test_a_checkpointed_photo_that_left_drive_is_swept(tmp_path, ckpt_every_photo):
+    """Its derivatives exist but it is in no manifest and has no doc, so the
+    ordinary removal path can never see it."""
+    drive, fs, blobs = _three(tmp_path)
+    real = _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs)
+    assert blobs.exists("ev1/photos/thumb/f1.jpg")
+    drive.download = real
+    del drive.files["f1"]
+    _run1(drive, fs, blobs)
+    assert "f1" not in _store(blobs)[0]["photos"]
+    for rel in ("ev1/photos/orig/f1.png", "ev1/photos/web/f1.jpg", "ev1/photos/thumb/f1.jpg"):
+        assert not blobs.exists(rel), rel
+    assert blobs.exists("ev1/photos/thumb/f2.jpg")
+
+
+def test_a_failed_checkpoint_write_does_not_fail_the_run(tmp_path, ckpt_every_photo, monkeypatch):
+    import job
+
+    def boom(self, entries):
+        raise RuntimeError("bucket says no")
+    monkeypatch.setattr(job.Checkpoint, "add", boom)
+    drive, fs, blobs = _three(tmp_path)
+    assert _run1(drive, fs, blobs)["photoCount"] == 3
+
+
+def test_checkpointing_can_be_switched_off(tmp_path, ckpt_every_photo, monkeypatch):
+    import job
+    monkeypatch.setattr(job, "CHECKPOINT_ENABLED", False)
+    drive, fs, blobs = _three(tmp_path)
+    _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs)
+    assert _ckpt_index(blobs) is None
+
+
+def test_resumed_photos_count_as_processed_in_the_heartbeat(tmp_path, ckpt_every_photo, monkeypatch):
+    import job
+    monkeypatch.setattr(job, "HEARTBEAT_SEC", 0)
+    drive, fs, blobs = _three(tmp_path)
+    real = _kill_at(drive, "f3")
+    with pytest.raises(Killed):
+        _run1(drive, fs, blobs)
+    drive.download = real
+    fs.states.clear()
+    _run1(drive, fs, blobs)
+    beats = [s for s in fs.states if s.get("status") == "running" and "total" in s]
+    assert beats[0] == {**beats[0], "processed": 2, "total": 3}
+
+
+def test_a_photo_with_no_detections_is_reused_not_reembedded(tmp_path):
+    """Its `photos` entry has no face/person rows; the reuse check used to
+    require rows, so such a photo was downloaded and re-embedded on every run."""
+    def embed(data: bytes) -> dict:
+        return fake_embed(data) if data == drive.files["f1"]["data"] else {"faces": [], "persons": []}
+
+    drive = FakeDrive({
+        "f1": drive_file("a.png", "md5-a", _png((200, 50, 50))),
+        "f2": drive_file("scenery.png", "md5-b", _png((50, 200, 50))),
+    })
+    fs = FakeFS(events={"ev1": {"driveFolderId": "folder123"}})
+    blobs = BlobStore(str(tmp_path))
+    cfg = Config(event_id="ev1")
+    run(cfg, drive, blobs, fs, embed, model_version=MODEL_V, face_dim=DIM, person_dim=DIM)
+    first = blobs.read(f"ev1/{EMB_DIR}/{MANIFEST}")
+
+    drive.downloads.clear()
+    summary = run(cfg, drive, blobs, fs, embed, model_version=MODEL_V, face_dim=DIM, person_dim=DIM)
+    assert drive.downloads == []
+    assert summary["reused"] == 2 and summary["embedded"] == 0
+    assert blobs.read(f"ev1/{EMB_DIR}/{MANIFEST}") == first
+    assert "f2" in json.loads(first)["photos"]

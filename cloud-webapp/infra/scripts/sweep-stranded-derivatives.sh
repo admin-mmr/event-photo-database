@@ -16,7 +16,8 @@
 #
 # WHAT MAKES AN OBJECT SAFE TO DELETE — all four must hold:
 #   1. its photoId is absent from the event's embeddings/manifest.json `photos`
-#      map (so the live index does not list it);
+#      map (so the live index does not list it) AND from the indexer's resume
+#      checkpoint (`index-checkpoint/`, see below);
 #   2. there is NO Firestore `photos/<photoId>` document — the authoritative
 #      check, because `download.ts` reads that doc before it signs any URL, and
 #      404s when it is missing. A doc means something can still ask for the bytes;
@@ -34,6 +35,14 @@
 # outright, and objects newer than MIN_AGE_HOURS (default 24) are never deleted
 # even on an idle event. Two independent guards, because the first one relies on
 # indexState being accurate and a crashed run can leave it stale.
+#
+# WHY THE CHECKPOINT COUNTS AS LIVE: a run that is killed mid-way leaves its
+# finished photos in `<event>/index-checkpoint/` (indexer/job.py `Checkpoint`)
+# and the NEXT run resumes them WITHOUT rewriting their objects. Those objects
+# are in no manifest and have no doc, and the dead run's indexState is stale, so
+# the in-flight guard no longer holds them — only this does. Deleting them would
+# make the resumed photos 404 in the gallery. An unreadable checkpoint skips
+# the event outright, like a missing manifest.
 #
 # DRY RUN BY DEFAULT: prints what it would delete, and its size. Pass --apply.
 #
@@ -169,7 +178,28 @@ def index_in_flight(event_id: str) -> tuple[bool, str]:
 
 
 def read_manifest(event_id: str) -> dict | None:
-    name = urllib.parse.quote(f"{event_id}/embeddings/manifest.json", safe="")
+    return read_json(f"{event_id}/embeddings/manifest.json")
+
+
+def checkpoint_photo_ids(event_id: str) -> set[str]:
+    """photoIds the indexer will RESUME from its checkpoint. Raises when the
+    checkpoint exists but cannot be read — the caller must then skip the event:
+    an unread checkpoint must never read as "nothing to protect"."""
+    idx = read_json(f"{event_id}/index-checkpoint/index.json")
+    if idx is None:
+        return set()
+    out: set[str] = set()
+    for seg in idx.get("segments", []):
+        meta = read_json(f"{event_id}/index-checkpoint/seg-{seg}.json")
+        # A listed segment that is gone is one the indexer cannot resume
+        # either, so it protects nothing.
+        for p in (meta or {}).get("photos", []):
+            out.add(p["photoId"])
+    return out
+
+
+def read_json(path: str) -> dict | None:
+    name = urllib.parse.quote(path, safe="")
     req = urllib.request.Request(f"{GCS}/{name}?alt=media",
                                 headers={"Authorization": f"Bearer {TOKEN}"})
     try:
@@ -251,7 +281,15 @@ for n, event_id in enumerate(events, 1):
         skipped.append(f"{event_id} (no manifest)")
         continue
 
-    live = set(manifest.get("photos", {}))
+    try:
+        resumable = checkpoint_photo_ids(event_id)
+    except Exception as exc:  # noqa: BLE001
+        print(f"  SKIP — resume checkpoint unreadable ({exc}); cannot tell live from stranded")
+        skipped.append(f"{event_id} (checkpoint unreadable)")
+        continue
+    if resumable:
+        print(f"  {len(resumable)} photo(s) held by the indexer's resume checkpoint")
+    live = set(manifest.get("photos", {})) | resumable
     dup_ids = {i for v in manifest.get("duplicates", {}).values() for i in v}
 
     # Group every object by the photoId encoded in its name.
