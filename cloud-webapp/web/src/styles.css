@@ -3241,6 +3241,7 @@ pre.error {
   display: block;
   margin-top: 6px;
 }
-.findme-credit {
+.findme-credit,
+.signin-credit {
   margin: 4px 0 12px;
 }
