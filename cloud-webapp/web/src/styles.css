@@ -3236,6 +3236,11 @@ pre.error {
   font-size: 13px;
   color: var(--text-muted);
 }
+/* The footer is plain inline text; give the credit its own line there. */
+.app-footer .insightface-credit {
+  display: block;
+  margin-top: 6px;
+}
 .findme-credit {
   margin: 4px 0 12px;
 }
