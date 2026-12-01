@@ -1086,6 +1086,15 @@
 - **Staging the detector forces a full re-index** (person crops genuinely change →
   new `+yolov8n+` tag → md5+version reuse check misses). Re-prepare the
   outfit-tagger's events too, since it keys on `sourceModelVersion`.
+- **buffalo_l is used under an InsightFace fee waiver (2026-12-01 → 2027-11-30),
+  and the "Powered by InsightFace" credit is its one condition — never remove it
+  while buffalo_l runs.** `web/src/components/InsightFaceCredit.tsx` renders it on
+  Find-Me and in the app-wide `Footer` (every page, sign-in included), linking to
+  https://www.insightface.ai/ with no extra heading or description, as InsightFace
+  asked; a test pins the text and URL. The waiver covers every club on the
+  platform but `buffalo_l` ONLY — a new face model needs its own licence. Renewal
+  is reviewed with InsightFace on 2027-12-01 (ROADMAP §1.1). We are grateful to
+  them for supporting the clubs' free photo search.
 - **License: RESOLVED — the project is AGPL-3.0.** `8ebb394` relicensed MIT →
   AGPL-3.0 *because* the bundled Ultralytics YOLOv8 detector is AGPL and makes the
   combined work AGPL, so LICENSE and NOTICE now agree and YOLOv8 is the sanctioned

@@ -31,6 +31,13 @@ case — they are NOT covered by, and may differ from, the AGPL terms above):
 InsightFace "buffalo_l"  —  SCRFD face detector (det_10g.onnx) and ArcFace
     face embedder (w600k_r50.onnx)
     https://github.com/deepinsight/insightface
+    https://www.insightface.ai/
+    Used under a licence-fee waiver granted by InsightFace (Jia Guo) for our
+    nonprofit photo search, covering every running club on the shared platform,
+    from 2026-12-01 through 2027-11-30, to be reviewed together on 2027-12-01.
+    In return the app shows a "Powered by InsightFace" credit linking to
+    insightface.ai. With our warm thanks to InsightFace for supporting
+    volunteer-run running clubs and the runners who find their photos here.
 
 OSNet (osnet_x0_25.onnx)  —  person re-identification ("outfit") embedder
     torchreid / deep-person-reid

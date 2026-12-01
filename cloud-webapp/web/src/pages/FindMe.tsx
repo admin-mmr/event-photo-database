@@ -76,6 +76,7 @@ import { Lightbox } from '../components/Lightbox.js';
 import { PageSizeSelect } from '../components/PageSizeSelect.js';
 import { Pager } from '../components/Pager.js';
 import { useStrings } from '../lib/i18n.js';
+import { InsightFaceCredit } from '../components/InsightFaceCredit.js';
 
 const STR = {
   en: {
@@ -1896,6 +1897,11 @@ export function FindMe(): JSX.Element {
           {t.backToGallery}
         </Link>
       </div>
+      {/* The credit InsightFace asked for in return for the buffalo_l fee waiver
+          — this is the photo-search page it names. Thank you, InsightFace. */}
+      <p className="findme-credit">
+        <InsightFaceCredit />
+      </p>
 
       {phase === 'consent' && (
         <div className="consent-card">

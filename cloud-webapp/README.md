@@ -223,6 +223,17 @@ Two operational rules that keep us compliant:
    license terms — review them for your use case; they are attributed in
    `NOTICE`.
 
+### Thank you, InsightFace
+
+Find Me's face detection and matching run on InsightFace's **buffalo_l** models.
+InsightFace has kindly waived the licence fee for our nonprofit photo search
+from **2026-12-01 through 2027-11-30** — for every running club on this shared
+platform — and we are very grateful for their support. In return the app shows a
+**"Powered by InsightFace"** credit linking to https://www.insightface.ai/ on the
+Find Me page and in the footer of every page
+(`web/src/components/InsightFaceCredit.tsx`). Keep that credit in place while
+buffalo_l is in production; the arrangement is reviewed together on 2027-12-01.
+
 If AGPL's copyleft is ever a problem, the alternative is Ultralytics' commercial
 YOLO license, or swapping in a permissively-licensed person detector and
 dropping the AGPL obligation.
