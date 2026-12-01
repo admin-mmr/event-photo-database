@@ -43,18 +43,27 @@ Owner: [PEOPLE_RECOGNITION_QUALITY_PLAN.md](PEOPLE_RECOGNITION_QUALITY_PLAN.md)
 status banners maintained there. Earlier session detail:
 [FINDME_SELFIE_QUALITY_HANDOFF.md](FINDME_SELFIE_QUALITY_HANDOFF.md).
 
-**1.1 The open question that outranks the rest: model licensing.**
+**1.1 Model licensing — `buffalo_l` RESOLVED for one year (2026-11-29).**
 The `buffalo_l` pack in production (SCRFD `det_10g` + ArcFace `w600k_r50`) is,
 per InsightFace's README, **"available for non-commercial research purposes
-only"**, and names `buffalo_l` as needing a licence. A free club service is
-non-commercial but it is not research. **Unresolved, and not something code
-settles** — it is a question for the board or a legal adviser. Nearly every
-strong face model inherits research-only training-set terms; CR-FIQA (Item 5's
-named model), LVFace, DEIMv2, DINOv3 and MobileCLIP are all off-limits on the
-same grounds. See the "September 2026 review" in the quality plan for the full
-licence audit and the permissive alternatives (RapidOCR, SigLIP 2, YOLO26n,
-eDifFIQA-T). Until this is answered, treat any embedder swap as blocked on the
-same question rather than on engineering.
+only"** and needs a licence. **InsightFace (Jia Guo) has generously waived the
+licence fee for our nonprofit photo search from 2026-12-01 through 2027-11-30**,
+covering every running club on the shared platform. Thank you, InsightFace —
+this is what keeps Find-Me free for the clubs.
+- **The one condition:** a plain "Powered by InsightFace" credit linking to
+  https://www.insightface.ai/ on the photo-search page and other relevant pages,
+  no extra heading or description. Shipped as `web/src/components/InsightFaceCredit.tsx`,
+  shown on Find-Me and in the app-wide footer (every page, sign-in included).
+- **Renewal: email Jia Guo in November 2027** to thank them again, report how the
+  clubs used it, and ask to continue — the arrangement is reviewed together on
+  **2027-12-01**. If it is not renewed, `buffalo_l` must come out of production
+  by 2027-11-30, so start that conversation early.
+- Still open: other strong face models inherit research-only training-set terms;
+  CR-FIQA (Item 5's named model), LVFace, DEIMv2, DINOv3 and MobileCLIP are
+  off-limits on the same grounds, and the waiver covers `buffalo_l` only — an
+  embedder swap (e.g. AdaFace, Item 7) needs its own licence. See the "September
+  2026 review" in the quality plan for the full audit and the permissive
+  alternatives (RapidOCR, SigLIP 2, YOLO26n, eDifFIQA-T).
 
 **1.2 Done since this file was written — do not re-plan these.**
 - **The stale-geometry re-index landed.** All events now carry real YOLOv8

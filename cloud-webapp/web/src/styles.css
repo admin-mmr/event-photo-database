@@ -3229,3 +3229,19 @@ pre.error {
   background: var(--warn-bg);
 }
 
+
+/* "Powered by InsightFace" — the credit for the buffalo_l fee waiver
+   (components/InsightFaceCredit.tsx). Small and quiet, but always visible. */
+.insightface-credit {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+/* The footer is plain inline text; give the credit its own line there. */
+.app-footer .insightface-credit {
+  display: block;
+  margin-top: 6px;
+}
+.findme-credit,
+.signin-credit {
+  margin: 4px 0 12px;
+}

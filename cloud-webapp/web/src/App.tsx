@@ -13,6 +13,7 @@ import { STORAGE_LOST_EVENT, announceStorageLost, isStorageLost, lostReasonOf, t
 import { reportClientError } from './lib/reportError.js';
 import { InAppBrowserWarning } from './components/InAppBrowserWarning.js';
 import { Footer } from './components/Footer.js';
+import { InsightFaceCredit } from './components/InsightFaceCredit.js';
 import { GuestSignInPrompt } from './components/GuestSignInPrompt.js';
 
 /** Inline brand glyph (folder + lens) — placeholder until a real logo asset. */
@@ -455,6 +456,12 @@ export function App(): JSX.Element {
             <BrandMark className="brand-mark brand-mark-lg" />
             <h2>{t.title}</h2>
             <p className="muted">{t.tagline}</p>
+            {/* The public landing page is where every attendee meets Find Me, so
+                the InsightFace credit (buffalo_l fee waiver) sits in the card,
+                not only in the footer. */}
+            <p className="signin-credit">
+              <InsightFaceCredit />
+            </p>
 
             {/* Name is captured once here and remembered for the session, so
                 Find Me never has to ask for it again. */}
