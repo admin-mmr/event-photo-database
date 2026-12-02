@@ -275,6 +275,9 @@ export interface RebuildResult {
   warnings: string[];
   conversionsCreated?: number;
   shortcutFallbacks?: number;
+  /** false when a deadline cut the linking short; a re-run picks up the rest
+   *  (already-linked targets are skipped). Absent = ran to completion. */
+  completed?: boolean;
 }
 
 export interface ServiceResult<T> {
@@ -637,6 +640,10 @@ async function resolveClubTagFolder(
  * Link every target into a shortcut folder, creating a shortcut only for targets
  * that don't already have one. Grants anyone/reader on each NEWLY-linked target
  * (a shortcut inherits the target's sharing); never re-grants existing ones.
+ *
+ * With `deadlineMs`, stops before creating the next shortcut once the deadline
+ * has passed and returns `completed: false`. Nothing is lost: the shortcuts made
+ * so far ARE the progress, and a re-run skips every target they already link.
  */
 export async function linkTargetsIntoShortcutFolder(
   shortcutFolderId: string,
@@ -644,7 +651,8 @@ export async function linkTargetsIntoShortcutFolder(
   targets: ReadonlyArray<DriveMediaFile>,
   existingTargetIds: ReadonlySet<string>,
   driveToken: string,
-): Promise<{ shortcutsCreated: number; shortcutsExisting: number; warnings: string[] }> {
+  deadlineMs?: number,
+): Promise<{ shortcutsCreated: number; shortcutsExisting: number; warnings: string[]; completed: boolean }> {
   const warnings: string[] = [];
   let shortcutsCreated = 0;
   let shortcutsExisting = 0;
@@ -653,6 +661,9 @@ export async function linkTargetsIntoShortcutFolder(
     if (linked.has(f.id)) {
       shortcutsExisting++;
       continue;
+    }
+    if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      return { shortcutsCreated, shortcutsExisting, warnings, completed: false };
     }
     const created = await createDriveShortcut(shortcutFolderId, f.id, f.name, { token: driveToken });
     if (!created.ok) {
@@ -663,7 +674,7 @@ export async function linkTargetsIntoShortcutFolder(
     shortcutsCreated++;
     linked.add(f.id);
   }
-  return { shortcutsCreated, shortcutsExisting, warnings };
+  return { shortcutsCreated, shortcutsExisting, warnings, completed: true };
 }
 
 async function rebuildClubScopedFolder(
@@ -671,6 +682,7 @@ async function rebuildClubScopedFolder(
   clubName: string,
   tag: string,
   spec: ClubScopedFolderSpec,
+  deadlineMs?: number,
 ): Promise<ServiceResult<RebuildResult>> {
   const spreadsheetId = sid();
   if (!spreadsheetId) return { ok: false, message: 'master Sheet not configured' };
@@ -706,7 +718,14 @@ async function rebuildClubScopedFolder(
   const { survivors: existing } = await dedupeFolderShortcuts(rawExisting, spec.folderName, warnings, driveToken);
   const linkedTargetIds = new Set(existing.map((s) => s.targetId));
 
-  const link = await linkTargetsIntoShortcutFolder(shortcutFolder.id, spec.folderName, targets, linkedTargetIds, driveToken);
+  const link = await linkTargetsIntoShortcutFolder(
+    shortcutFolder.id,
+    spec.folderName,
+    targets,
+    linkedTargetIds,
+    driveToken,
+    deadlineMs,
+  );
   for (const w of link.warnings) warnings.push(w);
 
   await upsertSpecialFolderRow(spreadsheetId, {
@@ -724,13 +743,14 @@ async function rebuildClubScopedFolder(
 
   return {
     ok: true,
-    message: `Rebuilt ${spec.folderName} for ${clubName}/${tag || '(no tag)'}: ${link.shortcutsCreated} new, ${link.shortcutsExisting} existing`,
+    message: `${link.completed ? 'Rebuilt' : 'Partly rebuilt (out of time)'} ${spec.folderName} for ${clubName}/${tag || '(no tag)'}: ${link.shortcutsCreated} new, ${link.shortcutsExisting} existing`,
     data: {
       shortcutsCreated: link.shortcutsCreated,
       shortcutsExisting: link.shortcutsExisting,
       targetFilesScanned: targets.length,
       foldersTouched: 1,
       warnings,
+      ...(link.completed ? {} : { completed: false }),
     },
   };
 }
@@ -844,6 +864,133 @@ export function rebuildEventVideoFolders(eventId: string): Promise<ScopeAggregat
 /** Rebuild every Album folder for an event (one per scope). Used as a step. */
 export function rebuildEventAlbumFolders(eventId: string): Promise<ScopeAggregateResult> {
   return aggregateScopeRebuild(eventId, (clubName, tag) => rebuildClubAlbumFolder(eventId, clubName, tag));
+}
+
+// ─── Resumable per-event rebuild (queue drains) ───────────────────────────────
+
+export type ScopeFolderKind = 'videos' | 'albums';
+
+/** One unit of resumable work: one kind of managed folder for one scope. */
+export interface FolderUnit {
+  clubName: string;
+  tag: string;
+  kind: ScopeFolderKind;
+}
+
+/**
+ * Where a resumable rebuild left off. Stored in the queue's batch doc between
+ * drains, so every field is optional and never `undefined` when written.
+ *   - `photosDone`: the Photos_NNN pass has run for this event.
+ *   - `next`: the first unit not yet finished. Units are ordered by club, then
+ *     tag (code point), then kind, so the cursor still points at the right place
+ *     when a club or tag folder is added or removed between drains.
+ */
+export interface ResumeCursor {
+  photosDone?: boolean;
+  next?: FolderUnit;
+}
+
+export interface ResumableRebuildResult {
+  /** true when every unit ran to the end; false when the deadline stopped it. */
+  completed: boolean;
+  /** Where to resume. Meaningful only when `completed` is false. */
+  cursor: ResumeCursor;
+  /** Did this call move the work forward (a unit finished, or shortcuts were
+   *  created)? A run that hits the deadline with neither is stuck. */
+  progressed: boolean;
+  agg: ScopeAggregateResult;
+}
+
+const cmpCodePoint = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+function cmpUnit(a: FolderUnit, b: FolderUnit, kinds: readonly ScopeFolderKind[]): number {
+  return (
+    cmpCodePoint(a.clubName, b.clubName) ||
+    cmpCodePoint(a.tag, b.tag) ||
+    kinds.indexOf(a.kind) - kinds.indexOf(b.kind)
+  );
+}
+
+/**
+ * The managed-folder rebuild for one event, cut into units that can stop at a
+ * deadline and resume from a cursor. Exists because the one-shot version
+ * (`rebuildAllSpecialFoldersForEvent`) cannot finish a big event inside one
+ * request: the NYC Marathon's Videos+Albums needed more than the 1800s request
+ * timeout, and since nothing was saved between attempts each retry restarted
+ * from Photos_NNN and was killed at the same point. On 2026-11-30 all three
+ * attempts died at exactly 1800s and the batch abandoned the event.
+ *
+ * Order: Photos_NNN once (when `photos`), then for every scope in code-point
+ * order, each of `kinds`. The deadline is checked before each unit and inside a
+ * unit's shortcut loop, so the call returns shortly after `deadlineMs` with a
+ * cursor at the unfinished unit. That unit re-walks its folder on resume, but
+ * every target it already linked is skipped, so the work never repeats.
+ *
+ * Photos_NNN itself is not split: it is incremental after a first build and
+ * finishes well inside the budget for every event so far (minutes for NYC).
+ */
+export async function rebuildEventFoldersResumable(
+  eventId: string,
+  opts: {
+    photos: boolean;
+    kinds: readonly ScopeFolderKind[];
+    cursor?: ResumeCursor;
+    deadlineMs: number;
+  },
+): Promise<ResumableRebuildResult> {
+  const agg = EMPTY_AGG();
+  const cursor: ResumeCursor = {};
+  if (opts.cursor?.photosDone) cursor.photosDone = true;
+  let progressed = false;
+
+  if (opts.photos && !cursor.photosDone) {
+    const r = await rebuildEventPhotoFolders(eventId).catch(
+      (err): ServiceResult<RebuildResult> => ({ ok: false, message: String(err) }),
+    );
+    // Same tolerance as rebuildAllSpecialFoldersForEvent: a Photos failure is
+    // reported, not fatal to the Videos/Album folders.
+    if (!r.ok) {
+      agg.ok = false;
+      agg.warnings.push(`Photos_NNN: ${r.message}`);
+    }
+    cursor.photosDone = true;
+    progressed = true;
+  }
+
+  const scopes = (await listEventScopes(eventId)).sort(
+    (a, b) => cmpCodePoint(a.clubName, b.clubName) || cmpCodePoint(a.tag, b.tag),
+  );
+  const resumeAt = opts.cursor?.next;
+  for (const scope of scopes) {
+    for (const kind of opts.kinds) {
+      const unit: FolderUnit = { clubName: scope.clubName, tag: scope.tag, kind };
+      if (resumeAt && cmpUnit(unit, resumeAt, opts.kinds) < 0) continue; // finished on an earlier drain
+      if (Date.now() >= opts.deadlineMs) {
+        return { completed: false, cursor: { ...cursor, next: unit }, progressed, agg };
+      }
+      const spec = kind === 'videos' ? VIDEOS_SPEC : ALBUM_SPEC;
+      const r = await rebuildClubScopedFolder(eventId, unit.clubName, unit.tag, spec, opts.deadlineMs).catch(
+        (err): ServiceResult<RebuildResult> => ({ ok: false, message: String(err) }),
+      );
+      agg.scopesProcessed++;
+      if (!r.ok) {
+        agg.ok = false;
+        agg.warnings.push(`${unit.clubName}/${unit.tag || '(no tag)'} ${kind}: ${r.message}`);
+      } else if (r.data) {
+        agg.foldersTouched += r.data.foldersTouched;
+        agg.shortcutsCreated += r.data.shortcutsCreated;
+        agg.shortcutsExisting += r.data.shortcutsExisting;
+        agg.filesScanned += r.data.targetFilesScanned;
+        for (const w of r.data.warnings) agg.warnings.push(w);
+        if (r.data.completed === false) {
+          if (r.data.shortcutsCreated > 0) progressed = true;
+          return { completed: false, cursor: { ...cursor, next: unit }, progressed, agg };
+        }
+      }
+      progressed = true;
+    }
+  }
+  return { completed: true, cursor, progressed, agg };
 }
 
 /** Photo / video / total-media counts for an event's source tree. */

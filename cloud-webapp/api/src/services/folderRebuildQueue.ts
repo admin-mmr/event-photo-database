@@ -18,17 +18,21 @@
  *
  * Drive calls inside the rebuilds are already paced by driveRateLimit, so a big
  * batch simply spreads across several drain ticks rather than timing out.
+ *
+ * ONE event can also be too big for one drain: the Videos/Album work (the
+ * 'videos-albums' kind, and a 'full' batch's videos/albums steps) is resumable.
+ * After WORK_BUDGET_MS it saves a cursor (which club/tag/kind is next) and hands
+ * the event back to the front of the queue; the next drain carries on from there.
  */
 
 import { firestore } from '../lib/firestore.js';
 import { logger } from '../lib/logger.js';
 import {
   rebuildEventPhotoFolders,
-  rebuildAllSpecialFoldersForEvent,
   migrateEventPhotoShortcutsToFiles,
-  rebuildEventVideoFolders,
-  rebuildEventAlbumFolders,
+  rebuildEventFoldersResumable,
   countEventMedia,
+  type ResumeCursor,
 } from './specialFoldersService.js';
 import { rebuildPublicFolderIndex } from './publicFolderIndexService.js';
 
@@ -70,6 +74,19 @@ export interface StepProgress {
   startedAt?: string;
   /** How many times this step has been claimed (first claim = 1). */
   attempts?: number;
+  /** Where a resumable step (videos / albums) left off when it handed back. */
+  cursor?: ResumeCursor;
+  /** Consecutive hand-backs that made no progress (see MAX_ATTEMPTS). */
+  stalls?: number;
+}
+
+/** A resumable event's saved place between drains (the 'videos-albums' kind). */
+export interface ResumeState {
+  cursor: ResumeCursor;
+  /** Consecutive hand-backs that made no progress (see MAX_ATTEMPTS). */
+  stalls: number;
+  /** Total hand-backs so far — for the progress log only. */
+  yields: number;
 }
 
 /** An event claimed by a drain and not yet recorded. `attempts` counts claims
@@ -102,6 +119,10 @@ export interface RebuildBatch {
   eventId?: string;
   /** Ordered step progress for a 'full' batch (undefined for the list kinds). */
   steps?: StepProgress[];
+  /** Saved place of each event that handed back unfinished, keyed by eventId.
+   *  Such an event goes back to the FRONT of `pending`; the next claim resumes
+   *  it from here. Cleared when the event is recorded done or failed. */
+  resume?: Record<string, ResumeState>;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -141,25 +162,62 @@ export const LEASE_MS = REQUEST_TIMEOUT_MS + 5 * 60_000;
  *  batch open; after this many claims it is recorded as failed instead. */
 export const MAX_ATTEMPTS = 3;
 
+/** How long one drain works on a resumable event (or step) before saving its
+ *  place and handing it back. Well under REQUEST_TIMEOUT_MS so the hand-back
+ *  always happens before Cloud Run kills the request: a killed request saves
+ *  nothing, which is exactly how the NYC Marathon's Videos+Albums rebuild
+ *  failed — three attempts, each restarted from the top and each killed at
+ *  1800s. A hand-back is not an attempt (attempts count drains that DIED); only
+ *  MAX_ATTEMPTS hand-backs in a row with no progress fail the event. */
+export const WORK_BUDGET_MS = 15 * 60_000;
+
 const now = (): string => new Date().toISOString();
 
 function batchRef(id: string) {
   return firestore().collection(COLLECTION).doc(id);
 }
 
+/** What became of one event's turn in a drain. */
+type EventOutcome =
+  | { completed: true }
+  | { completed: false; cursor: ResumeCursor; progressed: boolean };
+
 /** Run one event through the rebuild for the given kind. Throws on failure so
- *  the caller can record it against the batch. */
-async function rebuildOne(kind: EventLoopKind, eventId: string): Promise<void> {
+ *  the caller can record it against the batch. 'videos-albums' is resumable: it
+ *  stops at `deadlineMs` and returns where it got to (see WORK_BUDGET_MS). */
+async function rebuildOne(
+  kind: EventLoopKind,
+  eventId: string,
+  cursor: ResumeCursor | undefined,
+  deadlineMs: number,
+): Promise<EventOutcome> {
   if (kind === 'videos-albums') {
-    await rebuildAllSpecialFoldersForEvent(eventId);
-    return;
+    const r = await rebuildEventFoldersResumable(eventId, {
+      photos: true,
+      kinds: ['videos', 'albums'],
+      ...(cursor ? { cursor } : {}),
+      deadlineMs,
+    });
+    return r.completed ? { completed: true } : { completed: false, cursor: r.cursor, progressed: r.progressed };
   }
   const r =
     kind === 'photos'
       ? await rebuildEventPhotoFolders(eventId)
       : await migrateEventPhotoShortcutsToFiles(eventId);
   if (!r.ok) throw new Error(r.message || `rebuild failed for ${eventId}`);
+  return { completed: true };
 }
+
+/** A cursor with no `undefined` fields, safe to write to the document store. */
+function storableCursor(c: ResumeCursor): ResumeCursor {
+  const out: ResumeCursor = {};
+  if (c.photosDone) out.photosDone = true;
+  if (c.next) out.next = { clubName: c.next.clubName, tag: c.next.tag, kind: c.next.kind };
+  return out;
+}
+
+const describeCursor = (c: ResumeCursor): string =>
+  c.next ? `${c.next.clubName}/${c.next.tag || '(no tag)'} ${c.next.kind}` : c.photosDone ? 'after Photos_NNN' : 'start';
 
 /**
  * Create a batch for `eventIds`. Returns the batch id + total. The work is done
@@ -243,10 +301,10 @@ async function oldestRunningBatch(): Promise<RebuildBatch | null> {
  *  whose lease has expired (a previous drain died mid-event) and re-stamps it;
  *  otherwise pops the next pending event. Returns the claimed event id, or null
  *  if nothing is runnable right now. */
-async function claimNext(id: string): Promise<string | null> {
-  const { claimed, abandoned } = await firestore().runTransaction(async (tx) => {
+async function claimNext(id: string): Promise<{ eventId: string; cursor?: ResumeCursor } | null> {
+  const { claimed, abandoned, cursor } = await firestore().runTransaction(async (tx) => {
     const snap = await tx.get(batchRef(id));
-    if (!snap.exists) return { claimed: null, abandoned: [] as InFlight[] };
+    if (!snap.exists) return { claimed: null, abandoned: [] as InFlight[], cursor: undefined };
     const pending = (snap.get('pending') as string[] | undefined) ?? [];
     const failed = (snap.get('failed') as Array<{ eventId: string; error: string }> | undefined) ?? [];
     let inProgress = (snap.get('inProgress') as InFlight[] | undefined) ?? [];
@@ -290,12 +348,56 @@ async function claimNext(id: string): Promise<string | null> {
     }
 
     if (claimed !== null || abandoned.length > 0) tx.update(batchRef(id), patch);
-    return { claimed, abandoned };
+    const resume = (snap.get('resume') as Record<string, ResumeState> | undefined) ?? {};
+    return { claimed, abandoned, cursor: claimed !== null ? resume[claimed]?.cursor : undefined };
   });
   for (const e of abandoned) {
     logger.warn({ batchId: id, eventId: e.eventId, attempts: e.attempts ?? 1 }, 'rebuild event abandoned');
   }
-  return claimed;
+  if (claimed === null) return null;
+  return cursor ? { eventId: claimed, cursor } : { eventId: claimed };
+}
+
+/**
+ * Hand an unfinished event back: drop its in-flight entry, save where it got to
+ * and put it at the FRONT of `pending`, so the next drain resumes it before
+ * starting anything else. Not an attempt — the drain did not die. But a
+ * hand-back that made no progress counts as a stall, and MAX_ATTEMPTS stalls in
+ * a row fail the event (a unit that can never get past its own Drive listing
+ * inside WORK_BUDGET_MS would otherwise be handed back forever).
+ */
+async function yieldEvent(id: string, eventId: string, cursor: ResumeCursor, progressed: boolean): Promise<void> {
+  const failedNow = await firestore().runTransaction(async (tx) => {
+    const snap = await tx.get(batchRef(id));
+    if (!snap.exists) return false;
+    const pending = (snap.get('pending') as string[] | undefined) ?? [];
+    const inProgress = (snap.get('inProgress') as InFlight[] | undefined) ?? [];
+    const failed = (snap.get('failed') as Array<{ eventId: string; error: string }> | undefined) ?? [];
+    const resume = { ...((snap.get('resume') as Record<string, ResumeState> | undefined) ?? {}) };
+    const prev = resume[eventId];
+    const stalls = progressed ? 0 : (prev?.stalls ?? 0) + 1;
+    const patch: Record<string, unknown> = {
+      inProgress: inProgress.filter((e) => e.eventId !== eventId),
+      updatedAt: now(),
+    };
+    if (stalls >= MAX_ATTEMPTS) {
+      delete resume[eventId];
+      if (!failed.some((f) => f.eventId === eventId)) {
+        patch.failed = [
+          ...failed,
+          { eventId, error: `no progress in ${stalls} drains in a row (stuck at ${describeCursor(cursor)})` },
+        ];
+      }
+    } else {
+      resume[eventId] = { cursor: storableCursor(cursor), stalls, yields: (prev?.yields ?? 0) + 1 };
+      patch.pending = [eventId, ...pending.filter((e) => e !== eventId)];
+    }
+    patch.resume = resume;
+    tx.update(batchRef(id), patch);
+    return stalls >= MAX_ATTEMPTS;
+  });
+  if (failedNow) logger.warn({ batchId: id, eventId, at: describeCursor(cursor) }, 'rebuild event stalled; failed');
+  else logger.info({ batchId: id, eventId, at: describeCursor(cursor), progressed }, 'rebuild event handed back to resume');
 }
 
 /** Record a finished event against the batch and drop it from the in-flight
@@ -310,6 +412,12 @@ async function recordResult(id: string, eventId: string, error: string | null): 
     const failed = (snap.get('failed') as Array<{ eventId: string; error: string }> | undefined) ?? [];
     const remainingInFlight = inProgress.filter((e) => e.eventId !== eventId);
     const patch: Record<string, unknown> = { inProgress: remainingInFlight, updatedAt: now() };
+    const resume = (snap.get('resume') as Record<string, ResumeState> | undefined) ?? {};
+    if (eventId in resume) {
+      const rest = { ...resume };
+      delete rest[eventId];
+      patch.resume = rest;
+    }
     if (error) {
       if (!failed.some((f) => f.eventId === eventId)) patch.failed = [...failed, { eventId, error }];
     } else if (!done.includes(eventId)) {
@@ -343,7 +451,7 @@ async function finalizeIfComplete(id: string): Promise<{ justFinished: boolean; 
  *  lease has expired) and mark it 'running'. Returns its key, or null if every
  *  step is terminal / freshly running. Transactional so overlapping drains never
  *  run the same step at once. */
-async function claimNextStep(id: string): Promise<StepKey | null> {
+async function claimNextStep(id: string): Promise<{ key: StepKey; cursor?: ResumeCursor } | null> {
   return firestore().runTransaction(async (tx) => {
     const snap = await tx.get(batchRef(id));
     if (!snap.exists) return null;
@@ -370,8 +478,41 @@ async function claimNextStep(id: string): Promise<StepKey | null> {
       steps[idx] = { ...s, status: 'running', startedAt: now(), attempts };
     }
     if (changed) tx.update(batchRef(id), { steps, updatedAt: now() });
-    return idx === -1 ? null : steps[idx]!.key;
+    if (idx === -1) return null;
+    const { key, cursor } = steps[idx]!;
+    return cursor ? { key, cursor } : { key };
   });
+}
+
+/** Hand a resumable step back as 'pending' with its saved place (the step-kind
+ *  twin of yieldEvent: not an attempt, and MAX_ATTEMPTS no-progress hand-backs
+ *  in a row fail it). */
+async function yieldStep(
+  id: string,
+  key: StepKey,
+  cursor: ResumeCursor,
+  progressed: boolean,
+  note: string,
+): Promise<void> {
+  await firestore().runTransaction(async (tx) => {
+    const snap = await tx.get(batchRef(id));
+    if (!snap.exists) return;
+    const steps = ((snap.get('steps') as StepProgress[] | undefined) ?? []).map((s): StepProgress => {
+      if (s.key !== key) return s;
+      const stalls = progressed ? 0 : (s.stalls ?? 0) + 1;
+      if (stalls >= MAX_ATTEMPTS) {
+        return {
+          ...s,
+          status: 'failed',
+          stalls,
+          error: `no progress in ${stalls} drains in a row (stuck at ${describeCursor(cursor)})`,
+        };
+      }
+      return { ...s, status: 'pending', cursor: storableCursor(cursor), stalls, note };
+    });
+    tx.update(batchRef(id), { steps, updatedAt: now() });
+  });
+  logger.info({ batchId: id, step: key, at: describeCursor(cursor), progressed }, 'rebuild step handed back to resume');
 }
 
 /** A step field patch. Values may be `undefined` (the runStep counts are
@@ -406,11 +547,18 @@ type StepOutcome = {
   note?: string;
   /** Totals to pre-fill on OTHER steps (the count step seeds the denominators). */
   siblingTotals?: Partial<Record<StepKey, number>>;
+  /** Set when a resumable step ran out of time: hand it back, don't finish it. */
+  unfinished?: { cursor: ResumeCursor; progressed: boolean };
 };
 
 /** Run one step's Drive work. Throws only on a fundamental failure (missing
  *  Sheet / event); per-scope hiccups are folded into the note as warnings. */
-async function runStep(eventId: string, key: StepKey): Promise<StepOutcome> {
+async function runStep(
+  eventId: string,
+  key: StepKey,
+  cursor: ResumeCursor | undefined,
+  deadlineMs: number,
+): Promise<StepOutcome> {
   if (key === 'count') {
     const c = await countEventMedia(eventId);
     return {
@@ -427,13 +575,22 @@ async function runStep(eventId: string, key: StepKey): Promise<StepOutcome> {
     return { total: d?.targetFilesScanned ?? 0, done: d?.foldersTouched ?? 0, note: r.message };
   }
   if (key === 'videos' || key === 'albums') {
-    const r = key === 'videos' ? await rebuildEventVideoFolders(eventId) : await rebuildEventAlbumFolders(eventId);
+    const res = await rebuildEventFoldersResumable(eventId, {
+      photos: false,
+      kinds: [key],
+      ...(cursor ? { cursor } : {}),
+      deadlineMs,
+    });
+    const r = res.agg;
     const warn = r.warnings.length ? `, ${r.warnings.length} warning(s)` : '';
-    return {
-      total: r.scopesProcessed,
-      done: r.foldersTouched,
-      note: `${r.shortcutsCreated} new, ${r.shortcutsExisting} existing${warn}`,
-    };
+    const note = `${r.shortcutsCreated} new, ${r.shortcutsExisting} existing${warn}`;
+    if (!res.completed) {
+      return {
+        note: `${note}; resuming at ${describeCursor(res.cursor)}`,
+        unfinished: { cursor: res.cursor, progressed: res.progressed },
+      };
+    }
+    return { total: r.scopesProcessed, done: r.foldersTouched, note };
   }
   // key === 'public'
   const rows = await rebuildPublicFolderIndex();
@@ -458,17 +615,23 @@ async function finalizeFullIfComplete(id: string): Promise<boolean> {
 
 /** Drain a single-event 'full' batch step-by-step within the budget. Each step
  *  is bounded Drive work that fits the 60s cap, so the request never 502s. */
-async function drainFullBatch(batch: RebuildBatch, budgetMs: number): Promise<DrainSummary> {
+async function drainFullBatch(batch: RebuildBatch, budgetMs: number, workBudgetMs: number): Promise<DrainSummary> {
   const eventId = batch.eventId ?? '';
   const start = Date.now();
   let processed = 0;
   let failed = 0;
 
   while (Date.now() - start < budgetMs) {
-    const key = await claimNextStep(batch.id);
-    if (!key) break;
+    const claim = await claimNextStep(batch.id);
+    if (!claim) break;
+    const { key } = claim;
     try {
-      const out = await runStep(eventId, key);
+      const out = await runStep(eventId, key, claim.cursor, Date.now() + workBudgetMs);
+      if (out.unfinished) {
+        await yieldStep(batch.id, key, out.unfinished.cursor, out.unfinished.progressed, out.note ?? '');
+        processed++;
+        break;
+      }
       await patchStep(batch.id, key, { status: 'done', total: out.total, done: out.done, note: out.note });
       // Seed the later steps' denominators from the count pre-pass.
       if (out.siblingTotals) {
@@ -507,22 +670,33 @@ export interface DrainSummary {
  * no-op (one indexed query) when nothing is queued, so a frequent scheduler tick
  * costs almost nothing while idle.
  */
-export async function drainRebuildQueue(budgetMs = DRAIN_BUDGET_MS): Promise<DrainSummary> {
+export async function drainRebuildQueue(
+  budgetMs = DRAIN_BUDGET_MS,
+  workBudgetMs = WORK_BUDGET_MS,
+): Promise<DrainSummary> {
   const batch = await oldestRunningBatch();
   if (!batch) return { drained: false, processed: 0, failed: 0, remaining: 0, finished: false };
 
   // Single-event 'full' rebuilds drain by ordered step, not by event.
-  if (batch.kind === 'full') return drainFullBatch(batch, budgetMs);
+  if (batch.kind === 'full') return drainFullBatch(batch, budgetMs, workBudgetMs);
 
   const start = Date.now();
   let processed = 0;
   let failed = 0;
 
   while (Date.now() - start < budgetMs) {
-    const eventId = await claimNext(batch.id);
-    if (!eventId) break;
+    const claim = await claimNext(batch.id);
+    if (!claim) break;
+    const { eventId } = claim;
     try {
-      await rebuildOne(batch.kind, eventId);
+      const out = await rebuildOne(batch.kind, eventId, claim.cursor, Date.now() + workBudgetMs);
+      if (!out.completed) {
+        // Out of time, not failed: save the place and let the next drain resume.
+        // This request has spent its long budget, so stop claiming.
+        await yieldEvent(batch.id, eventId, out.cursor, out.progressed);
+        processed++;
+        break;
+      }
       await recordResult(batch.id, eventId, null);
     } catch (err) {
       failed++;
