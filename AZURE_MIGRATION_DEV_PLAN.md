@@ -1018,7 +1018,7 @@ different CPUs is not bit-identical; anything looser is a real difference).
 
 | Invariant (CLAUDE.md section) | GCP today | Azure | Pinned by |
 |---|---|---|---|
-| Zero idle cost | Cloud Run `min-instances=0`, CPU throttled | Container Apps `minReplicas=0`, Consumption plan; jobs instead of always-on | `assert-footprint.sh` |
+| Zero idle cost | Cloud Run `min-instances=0`, CPU throttled | Container Apps `minReplicas=0`, Consumption profile in a workload-profiles environment; **no Dedicated profile in the main environment** (it carries an hourly management fee); jobs instead of always-on | `assert-footprint.sh` |
 | Originals only via short-lived signed URLs, never streamed | V4 signed URL, 302 | user-delegation SAS (≤60 min), 302 | `download.test.ts`, contract `signReadUrl` |
 | Signed-URL `fetch().blob()` needs CORS | bucket CORS script | **account**-level Blob CORS, one merged rule set (see D11) | `assert-footprint.sh` + AZ4 smoke |
 | Derivatives storage class floor, no retrieval fees | Autoclass → Archive | Lifecycle → Cool 30d → **Cold** 90d. **Never Archive tier**: Azure Archive is *offline* (hours of rehydration), so a SAS to it fails; GCS Archive is online | lifecycle JSON + assert |
@@ -1031,7 +1031,7 @@ different CPUs is not bit-identical; anything looser is a real difference).
 | Never delete staged bytes on an unproven duplicate | GCS md5 | Blob has **no md5** for browser-committed blobs → G4 | G4 test |
 | Chunked uploads: chunk id = task name, dedupe on re-sent `/complete` | Cloud Tasks name 409 | Storage Queue has no names → dispatch ledger (G2) | `TaskQueue` contract |
 | Recovery chunks staggered by bytes | Cloud Tasks `scheduleTime` | Storage Queue `visibilityTimeout` on send (≤7 days) | `TaskQueue` contract |
-| Long machine work (≤1800 s) | api timeout 1800 s, asserted | **ACA ingress caps HTTP at 240 s** (verify) → run as Jobs (D12) | `assert-footprint.sh` |
+| Long machine work (≤1800 s) | api timeout 1800 s, asserted | **ACA ingress caps HTTP at 240 s** (confirmed, not configurable) → run as Jobs (D12) | `assert-footprint.sh` |
 | User-facing 60 s cutoff; matcher 50 s → 429 `matcher_warming_up` | Firebase Hosting | No Hosting proxy (D6), ACA 240 s; **keep 50 s / 429 unchanged** so the web client logic is identical | `warmRetry.ts` tests |
 | Matcher reload: metadata-only version check, background reload, pinned ranged download | GCS generation, parallel ranges | ETag check ✅; **ranged/pinned download missing** (G5) | `test_store.py` |
 | Indexer writes `.npy` then manifest LAST; checkpoints in own prefix | GCS | Blob, same order (BlobStore) | `test_job.py` |
@@ -1114,11 +1114,11 @@ Each was added to GCP after the September plan and has no Azure path yet.
 - **G11 — indexer sizing for 100k+ events** (extends ROADMAP §5.1). GCP now runs
   8 vCPU / 32 GiB / 24 h. Consumption tops out at 4 vCPU / 8 GiB, which a
   NYC-Marathon-size store cannot fit in memory. Checkpointing fixed the timeout
-  half; the memory half needs a dedicated workload profile (D8/E-series) **only for
-  the indexer job, scaled to 0 nodes**. **Verify** whether the environment then
-  carries a fixed plan-management fee; if it does, that breaks zero-idle-cost and
-  the alternative is to run the indexer for big events as an Azure Container
-  Instance created per run.
+  half. The memory half is **resolved in the step 0 findings (§6.5)**: Consumption
+  for normal events, plus an event-only environment with an E-series profile, created
+  by `event-scale.sh up` and deleted by `down`. The Dedicated plan management fee is
+  confirmed and is charged per environment, so it must never be added to the main
+  environment.
 
 ### 6.4 New decisions
 
@@ -1137,7 +1137,7 @@ and `mmrphotosstaging` (soft delete on, 7 d / 30 d lifecycle, CORS for uploads).
 **D12 — On Azure, anything that can run longer than ~4 minutes is a Job, not an
 HTTP request.** GCP stretched the api request timeout to 1800 s for the upload
 worker, folder rebuild and recovery chunks. ACA ingress caps HTTP requests well
-below that (documented as 240 s — **verify in AZ0**). The fix keeps the logic
+below that (**240 s, fixed — confirmed 2026-12-04**, §6.5 step 0). The fix keeps the logic
 identical: each long handler's body moves into a function
 (`processUploadChunk(payload)`, `drainFolderRebuild()`, `drainDuplicates()`,
 `sweepUploads()`, …) called by **both** the existing GCP route **and** a thin
@@ -1164,6 +1164,49 @@ free tier over MySQL (AZ0 already says Cosmos). Verify the three Azure facts thi
 plan rests on against current docs: the ACA HTTP request timeout, the
 Consumption-plan vCPU/memory ceiling, and dedicated-profile billing at 0 nodes.
 *Gate:* answers written into this file.
+
+**Step 0 findings — Microsoft Learn, read 2026-12-04.** Two of the three facts are
+confirmed; the third was close, and has a cost catch.
+
+| # | Fact | Finding | Source |
+|---|---|---|---|
+| 1 | ACA HTTP request timeout | **Confirmed: 240 s, fixed.** The ingress settings have no timeout property, and no plan or profile is documented as changing it. **D12 stands.** | `container-apps/ingress-overview` (updated 2026-12-01) |
+| 2 | Consumption ceiling | **Confirmed: 4 vCPU / 8 GiB per replica**, memory fixed at 2 GiB per vCPU (16 sizes from 0.25/0.5 to 4/8). **A Consumption-only environment is capped lower, at 2 vCPU / 4 GiB**, so step 3 must create a **workload-profiles** environment. The Jobs pages state no separate ceiling (assumed the same; the step 3 scratch run confirms it). The **Flexible** profile (preview) allows 4 vCPU / **16 GiB** per replica. | `workload-profiles-overview` (2026-06-26), `containers` (2026-03-25) |
+| 3 | Dedicated profile billing at 0 nodes | **No compute charge at 0 instances** (billing is per running instance), **but** an environment with *any* Dedicated profile pays a fixed hourly **Dedicated plan management fee**, which by the page's wording applies even when the profile has 0 nodes. The price did not render (`$-`), so read it from the portal calculator. That fee breaks zero-idle-cost if the profile stays in the main environment. | `container-apps/billing` (2026-03-25), pricing page |
+
+Related facts found on the way, which change sizing and cost assumptions:
+
+- **Jobs `replicaTimeout` has no documented maximum or default.** Every example uses
+  1800. The page also says platform maintenance can interrupt long replicas, so keep
+  `replicaRetryLimit ≥ 1`; checkpoints make that safe. Set 86400 for the indexer in
+  the step 3 scratch run and confirm the API accepts it.
+- **The free grant is smaller than GCP's: 180,000 vCPU-s, 360,000 GiB-s and 2M
+  requests per subscription per month** (GCP's shared pool: 240k / 450k). The
+  request grant does not apply to Jobs (they have no ingress). Re-cost an event month
+  against that.
+- **Event-driven Jobs with an `azure-queue` scaler are documented** (min executions
+  0, 30 s default polling), with "typically" one event per execution. D12's upload
+  worker must therefore tolerate a batch of messages per execution. It already
+  does, because the md5 claim makes a double delivery harmless.
+- **Concurrent job replicas draw on a per-environment "Consumption Cores" quota**
+  with no documented default. Read it with `az containerapp env list-usages` in step
+  3 before trusting `event-scale.sh up` concurrency. A big event's queue fan-out at 4
+  vCPU each can hit it.
+
+**G11 resolved by these findings — big-event indexer sizing:**
+
+1. **Normal events:** Consumption, 4 vCPU / 8 GiB, `INDEX_CONCURRENCY=4` (the proven
+   pairing), `replicaTimeout` 86400, retry ≥ 1. $0 idle.
+2. **100k+ photo events:** `event-scale.sh up` adds a Dedicated **E-series** profile
+   (memory-optimized, 32 GiB+ per node, min 0) to a **separate, event-only
+   environment** that holds only the indexer job, and `down` **deletes that
+   environment**. The management fee is then paid only during the event window. That
+   follows the same "documented exception, removed by `down`" rule as the matcher's
+   warm window.
+3. **Try the Flexible profile first** (4 vCPU / 16 GiB per replica, no dedicated
+   nodes): if it is GA by then, has no management fee, and 16 GiB holds the event's
+   store, it replaces option 2. Measure a store's peak RSS before deciding, because
+   memory scales with the event's *total* photos.
 
 **Step 1 — Clean the tree (S, ships on GCP).** Delete `azure-webapp/` (git history
 keeps it); create `cloud-webapp/infra/azure/{scripts,policies}` with the D10
