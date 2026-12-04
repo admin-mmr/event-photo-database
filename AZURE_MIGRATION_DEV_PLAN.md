@@ -4,6 +4,12 @@
 · **goal set 2026-09-26**: Find-Me moves 100% to Azure and GCP compute + storage
 are decommissioned — see **D9** for what must survive, **D10** for the code
 layout, and §3's stage table for the sequence.
+· **re-audited 2026-12-02** against the 45 commits since 2026-09-26 (checkpoints,
+chunked uploads, upload sweep, reCAPTCHA + client-IP, matcher warm reloads,
+outfit-tagger, calibration job, storage-class/soft-delete/AR settings). **Read
+§6 first**: how the two clouds are kept running *exactly* the same logic (§6.2),
+the new parity gaps that audit found (§6.3), and the step-by-step migration
+runbook (§6.5). Where §6 and §1–§5 disagree, §6 wins.
 **Companion docs:** `azure-webapp/AZURE.md` (service mapping), `azure-webapp/AZURE_MIGRATION_PROGRESS.md` (pilot checklist), `Azure_vs_GCP_Cost_Model.xlsx` (cost rationale), `CUTOVER_RUNBOOK.md` (GAS cutover, in flight).
 **Why Azure:** the org's Microsoft nonprofit grant ($2,000/yr, recurring) covers the projected workload ~80× over; existing Azure spend is ~$65/mo with a <$100/mo total ceiling. The GCP stack currently rides temporary credits. Azure egress is also cheaper (first 100 GB/mo free).
 
@@ -931,9 +937,11 @@ parallelizable and deployable to GCP incrementally (no long-lived branch).
    touching the real Workspace tenant. De-risk first: run
    `verify-drive-access.sh` from a scratch Container App in AZ0/AZ1, before
    any data-layer work.
-2. **Gallery paging semantics on Cosmos** — continuation tokens behave
+2. ~~**Gallery paging semantics on Cosmos** — continuation tokens behave
    differently from `startAfter` cursors (no bidirectional index reuse).
-   Golden-file tests comparing page sequences GCP-vs-Azure in AZ2.
+   Golden-file tests comparing page sequences GCP-vs-Azure in AZ2.~~
+   **Retired by D8** (keyset paging, same cursor on both clouds). What is left is
+   RU cost, which is risk 3.
 3. **Cosmos RU burn** — serverless/free-tier RU per query is unknown until
    measured; the reconcile job's upsert fan-out is the likely hotspot. Measure
    in AZ4 with Cost Management before AZ5.
@@ -942,3 +950,328 @@ parallelizable and deployable to GCP incrementally (no long-lived branch).
 5. **Grant/subscription assumptions** — confirm the $2,000/yr grant applies to
    this subscription and the free-tier Cosmos slot is free *before* AZ2's
    Cosmos-impl choices harden (AZ0).
+
+---
+
+## 6. Update 2026-12-02 — exact-logic parity, new gaps, and the migration runbook
+
+### 6.1 Where things stand (verified in the code today)
+
+| Area | State |
+|---|---|
+| Seams (AZ1/AZ2) | ✅ db (`lib/db/`, Cosmos impl), storage (`lib/storage/`, Blob impl), Google credentials (`lib/googleCredentials.ts`, and `indexer/drive.py` key path), `CLOUD_PROVIDER` switch. The api's `.eslintrc.cjs` enforces the seam with `no-restricted-imports`. Every service added since September (upload sweep, checkpoints, outfit-tagger store) went through the seams — **no new direct SDK import outside `lib/`**. |
+| AZ1 stragglers | ⬜ still the same three: `indexerJob.ts` (POSTs `run.googleapis.com/v2`), `uploadDispatch.ts` (POSTs `cloudtasks.googleapis.com/v2`), logger `severity` mapping. |
+| D10 layout | ⬜ **not executed**: `azure-webapp/` (the stale fork) still exists and `cloud-webapp/infra/azure/` does not. Do both before AZ3 so nobody edits the dead copy. |
+| AZ3 infra | ⬜ not started. The GCP side now has **9** scheduler jobs, 4 alert policies and 5 storage/registry settings scripts with no Azure counterpart (§6.4). |
+| Real subscription | ⬜ nothing has run against Azure yet. Still the main gap. |
+
+### 6.2 How to keep the logic *exactly* the same on both clouds
+
+"Exact" cannot mean the same SDK calls — Firestore and Cosmos, GCS and Blob, Cloud
+Tasks and Storage Queue genuinely behave differently. It means **the same
+business logic, with every provider difference absorbed in one named place and
+pinned by a test that runs against both**. Five rules, all of which the repo
+already half-follows; they are now the definition of done for every AZ item.
+
+**Rule 1 — One codebase, logic above the seam, nothing provider-shaped above it.**
+All behaviour (claims, leases, sweeps, retention, dedup, paging, rate limits)
+lives in `services/` and `routes/` and is written against `DocumentStore`,
+`ObjectStore`, `JobRunner` (new, §6.3 G1) and `TaskQueue` (new, G2). A seam may
+*normalize* a difference (md5 to lowercase hex, missing-delete is a no-op,
+`IS_DEFINED` on sort fields) but may never *decide* anything. Lint already blocks
+SDK imports outside `lib/`; extend the same rule to the two new seams, and to the
+Python services with a `pytest` that greps imports.
+
+**Rule 2 — One contract suite per seam, run against every implementation.**
+`documentStoreContract.ts` (24 cases) and `objectStoreContract.ts` (24) already
+run over the fake and over a *modelled* Cosmos/Blob. Add:
+
+- a **nightly CI job** that runs the same two suites against the real emulators
+  (Cosmos Linux emulator + Azurite containers) and against a scratch GCS/Firestore
+  emulator — the fakes are models, the emulators are closer to the truth;
+- the same contract shape for `JobRunner` and `TaskQueue` (G1/G2);
+- Python: `test_blobs.py` / `test_cosmos_meta.py` / matcher `test_store.py`
+  parametrized over every backend, as they are today, plus Azurite in the nightly.
+
+**Rule 3 — Every `CLAUDE.md` invariant gets a row in the parity matrix (§6.2.1)
+naming its GCP mechanism, its Azure mechanism, and the test that pins it.** An
+invariant with no Azure row is a migration bug waiting to happen; an Azure row with
+no test is a guess. The matrix is the checklist AZ4 signs off against.
+
+**Rule 4 — Infra is asserted after deploy, not trusted.** The 60-second-timeout
+incident (1,188 photos stranded) happened because CI and a script disagreed.
+`deploy-api.yml` now asserts the live timeout; every Azure deploy workflow does the
+same for the knobs that matter: request timeout, `minReplicas=0`, CPU/memory,
+secret refs, CORS rule set, lifecycle policy, soft-delete state. One script,
+`infra/azure/scripts/assert-footprint.sh`, run at the end of every deploy and
+nightly.
+
+**Rule 5 — Runtime parity is measured, not argued.** During stage 3 both clouds
+serve the same Drive/Sheet. `parity-check.mjs` (exists, GCP-only today) is pointed
+at both base URLs and diffs: event list, gallery pages for every sort order and
+club/tag filter, photo counts, `galleryFolders`, and Find-Me top-20 for a fixed set
+of stored selfies. Indexer output is compared per event: same photoId set, same
+face/person row counts, same boxes, embeddings within cosine ≥ 0.9999 (ONNX on
+different CPUs is not bit-identical; anything looser is a real difference).
+
+#### 6.2.1 Parity matrix — invariant → GCP → Azure → pinned by
+
+| Invariant (CLAUDE.md section) | GCP today | Azure | Pinned by |
+|---|---|---|---|
+| Zero idle cost | Cloud Run `min-instances=0`, CPU throttled | Container Apps `minReplicas=0`, Consumption plan; jobs instead of always-on | `assert-footprint.sh` |
+| Originals only via short-lived signed URLs, never streamed | V4 signed URL, 302 | user-delegation SAS (≤60 min), 302 | `download.test.ts`, contract `signReadUrl` |
+| Signed-URL `fetch().blob()` needs CORS | bucket CORS script | **account**-level Blob CORS, one merged rule set (see D11) | `assert-footprint.sh` + AZ4 smoke |
+| Derivatives storage class floor, no retrieval fees | Autoclass → Archive | Lifecycle → Cool 30d → **Cold** 90d. **Never Archive tier**: Azure Archive is *offline* (hours of rehydration), so a SAS to it fails; GCS Archive is online | lifecycle JSON + assert |
+| Soft delete OFF derivatives, ON staging | per-bucket | per-**account** on Azure → needs separate accounts (D11) | assert |
+| Registry keeps newest 5 | AR cleanup policy | ACR `acr purge` scheduled task (retention policy is Premium-only) | assert |
+| Indexer sweep: doc first, bytes second; missing blob = success | `BlobStore.remove` GCS | `_AzureContainer.delete` swallows `ResourceNotFoundError` | `test_job.py` (both backends) |
+| Stranded-derivatives sweep: 4 gates, Firestore check not vacuous | script over GCS + Firestore | same script over Blob + Cosmos; re-run the known-live-ids self-test | port `sweep-stranded-derivatives.sh` |
+| Duplicate removal: enqueue + drain, lease, per-chunk commit, code-point sort | Firestore txn + scheduler | Cosmos ETag txn (adapter) + scheduled Job | existing queue tests on both adapters |
+| Upload retry must not re-copy (claim, `verifyBeforeCopy`, `appProperties` tag, persisted batch folder) | Firestore claim | Cosmos claim via ETag `create`-409 loop | `uploadDedupService` tests over contract fakes |
+| Never delete staged bytes on an unproven duplicate | GCS md5 | Blob has **no md5** for browser-committed blobs → G4 | G4 test |
+| Chunked uploads: chunk id = task name, dedupe on re-sent `/complete` | Cloud Tasks name 409 | Storage Queue has no names → dispatch ledger (G2) | `TaskQueue` contract |
+| Recovery chunks staggered by bytes | Cloud Tasks `scheduleTime` | Storage Queue `visibilityTimeout` on send (≤7 days) | `TaskQueue` contract |
+| Long machine work (≤1800 s) | api timeout 1800 s, asserted | **ACA ingress caps HTTP at 240 s** (verify) → run as Jobs (D12) | `assert-footprint.sh` |
+| User-facing 60 s cutoff; matcher 50 s → 429 `matcher_warming_up` | Firebase Hosting | No Hosting proxy (D6), ACA 240 s; **keep 50 s / 429 unchanged** so the web client logic is identical | `warmRetry.ts` tests |
+| Matcher reload: metadata-only version check, background reload, pinned ranged download | GCS generation, parallel ranges | ETag check ✅; **ranged/pinned download missing** (G5) | `test_store.py` |
+| Indexer writes `.npy` then manifest LAST; checkpoints in own prefix | GCS | Blob, same order (BlobStore) | `test_job.py` |
+| One indexer run per event (`indexState` claim, `indexPendingAt`) | Firestore txn | Cosmos ETag txn | `indexTrigger` tests |
+| Index trigger with env overrides | Cloud Run Jobs API, `run.developer` | ACA `jobs/start` with template override, role on the job (G1) | `JobRunner` contract |
+| `rate_limits` expiry | Firestore TTL on `expireAt` (Timestamp) | Cosmos container TTL — **adapter does not set `ttl` yet** (G7) | contract case |
+| `find_me_uploads` — sweep, **never** TTL | scheduler | scheduled Job; **no** container TTL on that container | `referenceRetention` tests |
+| Client IP a bot cannot forge | Google front-end ranges | different front door (G3) | `clientIp.test.ts` per provider |
+| reCAPTCHA shadow, loud on config failure | reCAPTCHA Enterprise via API key | **unchanged** — a Google API, cloud-neutral (D13) | `recaptcha.test.ts` |
+| Machine token with grace window | Secret Manager `:latest` + `_PREVIOUS` | Key Vault refs; **verify** when ACA re-reads a versionless ref, and redo the rotation runbook (G8) | `cronAuth.test.ts` |
+| Severity → alert emails | pino `severity`, Cloud Monitoring policies | Azure Monitor log alerts on the same JSON fields (G6) | alert-as-code + fire-drill |
+| Drive pacing ~8/s, `driveFetch` token refresh | DWD via IAM `signJwt` | DWD via SA key (or WIF), same pacing gate | `driveRateLimit` tests |
+| Owner-only event delete, `OWNER_EMAILS` | env | env (unchanged) | `routeGuards.test.ts` |
+| Route guard table | api middleware (rules are deny-all backstop) | api middleware is the **only** guard | `routeGuards.test.ts` |
+
+### 6.3 Gaps the 2026-12-02 re-audit found (new AZ work)
+
+Each was added to GCP after the September plan and has no Azure path yet.
+
+- **G1 — `JobRunner` seam.** `indexerJob.ts` and the outfit-prepare / calibration
+  starts call `run.googleapis.com` directly. One interface —
+  `start(job, envOverrides) → executionId`, `status(executionId)` — with a Cloud
+  Run impl and an ACA impl (`POST …/Microsoft.App/jobs/<name>/start` with a
+  template override, managed identity). Grant the api identity a custom role with
+  only `Microsoft.App/jobs/start/action` + read on those jobs (§1.5 defect 3 still
+  open).
+- **G2 — `TaskQueue` seam with a dispatch ledger.** `uploadDispatch.ts` relies on
+  three Cloud Tasks features: **named tasks** (a re-sent `/complete` 409s instead of
+  copying twice), **`scheduleTime`** (recovery stagger), and **retries for up to
+  1800 s per attempt**. Azure Storage Queue gives delay (`visibilityTimeout`) and
+  retries (dequeue count) but no names. Restore the names with a ledger: before
+  enqueueing, `create` a `task_dispatch/<taskName>` doc; 409 = already dispatched.
+  That keeps the dedup on the same Cosmos ETag path that is already tested, and
+  costs nothing (Service Bus duplicate detection would need Standard tier). The
+  md5 claim stays the authoritative duplicate check either way.
+- **G3 — client IP on Azure.** `clientIp.ts` trusts "the hop before a Google front
+  end". On Azure (D6: SPA → Container App FQDN directly) the trusted hop is the ACA
+  ingress (Envoy). Make the trusted-proxy set a provider input: GCP =
+  `googleFrontEndRanges.ts`, Azure = "the last XFF hop the ACA ingress appended".
+  **Verify with a forged-header probe on a real Container App before shipping**,
+  exactly as was done for Hosting on 2026-11-02; until then keep
+  `GUEST_IP_LIMIT_MODE=shadow` on Azure.
+- **G4 — md5 on Azure staging blobs.** The upload sweep deletes a leftover only when
+  its md5 matches an indexed photo; Azure stores no md5 for browser-committed block
+  blobs, so on Azure **every** leftover would be kept forever (safe, but staging
+  grows without bound). Fix server-side: the worker already streams each staged
+  object to Drive — hash it in flight, and after Drive returns its own
+  `md5Checksum`, write the matching value back as the blob's `Content-MD5`. Never
+  trust a browser-supplied md5 for a delete decision.
+- **G5 — matcher Azure read path.** `_read_azure` does one `readall()` per file:
+  none of the 2026-11 fixes (parallel ranges, pinned to one version, retry by
+  range) are there. Port them: `download_blob(offset, length, etag=…,
+  match_condition=IfNotModified)` in `MATCHER_GCS_DOWNLOAD_PARALLEL` threads, a
+  412 meaning "store replaced mid-download, retry next interval". Rename the env
+  vars provider-neutrally, keeping the old names as aliases.
+- **G6 — logging and alerts.** Keep emitting the same JSON (`severity`, `alert`,
+  `msg`, `err`); Container Apps ships stdout to Log Analytics unchanged. Port the 4
+  policies in `infra/monitoring/` to KQL scheduled-query alerts (`severity in
+  ("ERROR","CRITICAL")`, `alert == "recaptcha_broken"`, the Find-Me and
+  stuck-selfie ones), plus `sync_token_previous` and
+  `client_ip_unrecognized_hop`. Note the difference that matters: ACA does **not**
+  file every 5xx at ERROR the way Cloud Run's request log does, so the 4xx-for-
+  retryable rule is now belt-and-braces rather than load-bearing — keep it anyway.
+- **G7 — Cosmos TTL.** `rate_limits.expireAt` relies on a Firestore TTL. Enable
+  container TTL (`defaultTtl: -1`) on `rate_limits` only, and have the adapter
+  write `ttl` seconds derived from `expireAt`. Add a contract case. Do **not**
+  enable TTL on `find_me_uploads` (same reason as on GCP).
+- **G8 — secrets.** Key Vault holds `SYNC-TRIGGER-TOKEN`, `-PREVIOUS`,
+  `RECAPTCHA-API-KEY`, `CONSENT-POLICY-VERSION`, the Google SA key. Rewrite the
+  rotation runbook for Key Vault refs (pin a version, then roll), and confirm on a
+  scratch app when a running replica picks up a new version.
+- **G9 — calibration job.** `monthly_calibration.py` reads Cloud Logging +
+  Firestore + GCS. Give it a log-source interface (Cloud Logging | Log Analytics
+  query) and run it on the db/storage seams. Low priority — it proposes, never
+  applies; it can stay on GCP until AZ6.
+- **G10 — big-event knobs.** `event-scale.sh up|down|status` gets an Azure twin:
+  queue consumer max replicas, staging lifecycle 30 d, managed folders off,
+  per-link limit, matcher `minReplicas=1` window, budget alert. Same "documented
+  exception, removed by `down`" rule.
+- **G11 — indexer sizing for 100k+ events** (extends ROADMAP §5.1). GCP now runs
+  8 vCPU / 32 GiB / 24 h. Consumption tops out at 4 vCPU / 8 GiB, which a
+  NYC-Marathon-size store cannot fit in memory. Checkpointing fixed the timeout
+  half; the memory half needs a dedicated workload profile (D8/E-series) **only for
+  the indexer job, scaled to 0 nodes**. **Verify** whether the environment then
+  carries a fixed plan-management fee; if it does, that breaks zero-idle-cost and
+  the alternative is to run the indexer for big events as an Azure Container
+  Instance created per run.
+
+### 6.4 New decisions
+
+**D11 — A dedicated storage account for Find-Me** (reverses AZ0's "reuse
+`mmrunnersstorage`"; **needs owner confirmation**). Three settings this app depends
+on are **per account** on Azure, not per container: CORS rules, blob soft delete,
+and the lifecycle policy document. Sharing `mmrunnersstorage` means the photo app's
+CORS opens the account that holds member profile photos and payment screenshots,
+the derivatives "soft delete OFF" setting would also remove soft delete from those
+member files, and egress for photos is not separable on the bill. A second account
+in `mmr-resources` (East US) keeps the "no new resource groups" rule and costs
+nothing idle. Two accounts would make the parity matrix match GCP exactly:
+`mmrphotosderiv` (soft delete off, Cool/Cold lifecycle, CORS for the SWA origin)
+and `mmrphotosstaging` (soft delete on, 7 d / 30 d lifecycle, CORS for uploads).
+
+**D12 — On Azure, anything that can run longer than ~4 minutes is a Job, not an
+HTTP request.** GCP stretched the api request timeout to 1800 s for the upload
+worker, folder rebuild and recovery chunks. ACA ingress caps HTTP requests well
+below that (documented as 240 s — **verify in AZ0**). The fix keeps the logic
+identical: each long handler's body moves into a function
+(`processUploadChunk(payload)`, `drainFolderRebuild()`, `drainDuplicates()`,
+`sweepUploads()`, …) called by **both** the existing GCP route **and** a thin
+`node dist/jobs/<name>.js` entrypoint in the same api image. On Azure, scheduled
+work becomes ACA scheduled Jobs, and the upload copy becomes an ACA **event-driven
+Job** with a KEDA `azure-queue` trigger (scales to zero, one execution per
+message). Same code path, different trigger — and the leases/claims already make
+both safe to run concurrently.
+
+**D13 — The GCP "identity shell" also keeps reCAPTCHA Enterprise, so it keeps a
+billing account.** Extends D9: DWD service account + Firebase Auth + reCAPTCHA
+Enterprise (API key, billed per assessment above the free tier). All are
+cloud-neutral Google APIs. The decommission checklist must say "delete compute and
+storage", never "detach billing".
+
+### 6.5 Migration runbook (the steps, in order)
+
+Each step has a gate; don't start the next until it passes. GCP stays primary and
+the sole Sheet writer until step 9.
+
+**Step 0 — Decide (1 day, owner).** Confirm D11 (dedicated storage accounts), D12
+(jobs for long work), the indexer sizing option for big events (G11), and Cosmos
+free tier over MySQL (AZ0 already says Cosmos). Verify the three Azure facts this
+plan rests on against current docs: the ACA HTTP request timeout, the
+Consumption-plan vCPU/memory ceiling, and dedicated-profile billing at 0 nodes.
+*Gate:* answers written into this file.
+
+**Step 1 — Clean the tree (S, ships on GCP).** Delete `azure-webapp/` (git history
+keeps it); create `cloud-webapp/infra/azure/{scripts,policies}` with the D10
+layout. Update ROADMAP/doc map links. *Gate:* `grep -r azure-webapp` finds only
+history notes.
+
+**Step 2 — Finish the seams (M, ships on GCP).** G1 `JobRunner`, G2 `TaskQueue` +
+ledger, D12 job entrypoints, G3 provider-aware client IP, G4 server-side md5,
+G5 matcher ranged read, G7 TTL, logger mapping. Every one lands behind
+`CLOUD_PROVIDER` with GCP behaviour byte-identical. *Gate:* all suites green, the
+nightly emulator job green, GCP prod unchanged for a week.
+
+**Step 3 — Infra as code (M).** `infra/azure/scripts/`, each idempotent and
+`create-or-update`, no `|| true`:
+
+1. `bootstrap.sh` — ACR (Basic), Container Apps environment (Consumption, existing
+   Log Analytics workspace), Cosmos (free tier, containers + per-container index
+   policies from `cosmos-indexes.json`, TTL on `rate_limits`), the two storage
+   accounts (D11) with containers `derivatives`, `staging`, `uploads`, Key Vault.
+2. `provision-identities.sh` — user-assigned identities per service; Blob Data
+   Contributor + Blob Delegator (api), Blob Data Reader (matcher), Contributor on
+   the derivatives container (indexer, outfit-tagger), Cosmos Built-in Data
+   Contributor, Key Vault Secrets User, ACR Pull, the custom job-start role.
+3. `provision-storage-policy.sh` — CORS, soft delete, lifecycle (D11, §6.2.1), one
+   script owning all three per account.
+4. `deploy-{api,matcher,indexer,outfit-tagger,web}.sh` — `minReplicas=0`;
+   web on SWA Free with `VITE_API_BASE` + `VITE_FIREBASE_CONFIG` (D3/D6, §1.7.5);
+   `X-Robots-Tag: noindex` restored.
+5. `provision-jobs.sh` — all **9** GCP schedules as ACA scheduled Jobs, plus the
+   upload-copy queue Job (D12): drive-sync (daily), index-scan (10 min),
+   email-daily, deleted-purge, duplicates-drain (2 min), folder-rebuild (2 min),
+   upload-sweep (hourly), reference-retention (daily), calibration (monthly).
+   **Created suspended.**
+6. `provision-alerts.sh` (G6), `provision-budget.sh` ($80/mo, 50/80/100 %,
+   anomaly alert, Log Analytics 5 GB/day cap), `provision-acr-purge.sh`.
+7. `assert-footprint.sh` (Rule 4).
+8. `.github/workflows/deploy-azure-*.yml` with Entra federated credentials.
+
+*Gate:* run 1→7 on an empty scratch resource group twice; the second run changes
+nothing; `assert-footprint.sh` passes; delete the scratch group.
+
+**Step 4 — Prove Google access from Azure (S).** Seed Key Vault; run
+`verify-g1-dwd.sh` (Drive, Sheets, Gmail as the DWD subject) from a Container App.
+This is the one integration that cannot be faked. *Gate:* all three succeed.
+
+**Step 5 — Copy primary data (S).** `azcopy copy` GCS→Blob for the derivatives
+bucket (`orig/`, `web/`, `thumb/`, every `<eventId>/embeddings/` and
+`<eventId>/outfit/`). **Do not copy staging** — it drains on GCP. Export
+`consents`, `match_feedback`, `match_runs`, `find_me_uploads` (+ their selfie
+objects in the uploads bucket, keeping `createdAt` so retention stays correct) to
+Cosmos with a one-off script over the two `DocumentStore` impls. *Gate:* object
+counts and total bytes match per prefix; doc counts match per collection.
+
+**Step 6 — Regenerate derived data (S).** Run reconcile on Azure **with Sheet
+writes disabled** (a `SHEET_WRITES=off` guard — add it in step 2 if it is not
+there) to rebuild the control-plane mirrors; run one index per event with no
+force (the copied manifests make it a metadata-only pass that rebuilds `photos`
+docs and `galleryFolders`). *Gate:* per-event photo counts equal GCP's.
+
+**Step 7 — Parallel read-only site (stage 3).** Azure serves gallery + Find-Me at
+its own URL; uploads and admin writes stay on GCP. Turn on only read-side Azure
+jobs (index-scan, so new GCP uploads index on Azure too, each cloud writing its own
+store). Run `parity-check.mjs` daily across both base URLs (Rule 5), and the
+indexer output comparison on two events. *Gate:* one week of zero unexplained
+diffs, identical Find-Me top-20 on the fixed selfie set, and Cosmos RU / Blob
+egress measured on a real day.
+
+**Step 8 — Write paths on Azure, behind a pilot link.** Point one test event's
+upload link at the Azure base; real phones (iOS Safari, Android, WeChat in-app),
+a closed-tab session (sweep files it), a recovery run, a duplicate-removal batch,
+an event delete on a throwaway event, a digest email. *Gate:* every flow in the
+parity matrix exercised once, end to end.
+
+**Step 9 — Cutover (stage 4), on a quiet day, never before an event.**
+1. Pause all GCP schedulers; wait for the Cloud Tasks queue and staging bucket to
+   drain (`recover-staged-uploads.sh` dry run shows nothing owed).
+2. Final `azcopy sync` of derivatives; re-run steps 5–6 for the delta.
+3. Resume Azure jobs; point the web domain at SWA; Azure is now the single Sheet
+   writer.
+4. Keep GCP deployed, idle, at zero instances — it costs nothing — as the rollback.
+   **Rollback** = pause Azure jobs, resume GCP schedulers, point DNS back,
+   `azcopy` any derivatives written since cutover back to GCS. The Sheet being SSOT
+   is what makes this cheap.
+*Gate:* a full live event day on Azure with the budget alert quiet.
+
+**Step 10 — Decommission (stage 5), after ≥ 4 stable weeks including one event.**
+Final verified copy, then delete Cloud Run services/jobs, Cloud Tasks queues,
+Cloud Scheduler jobs, Firestore data, GCS buckets, Artifact Registry. **Keep the
+project, its billing account, the DWD service account, Firebase Auth and
+reCAPTCHA Enterprise (D9, D13).** Then collapse the switch (D10): delete
+`firestoreDb.ts`, `gcsStore.ts`, the Cloud Run / Cloud Tasks impls, `infra/scripts/`,
+the GCP workflows; flatten `infra/azure/`; rewrite the GCP-specific sections of
+`CLAUDE.md`.
+
+### 6.6 Effort (replaces §4 for what is left)
+
+| Step | Size | Notes |
+|---|---|---|
+| 0 decide | S | owner + doc check |
+| 1 clean tree | S | |
+| 2 seams G1–G7 + D12 | **L** (~2–3 wks) | the long pole now; all ships on GCP |
+| 3 infra | M (~1–2 wks) | parallel with 2 |
+| 4 DWD from Azure | S | do it as early as step 3 allows — highest risk |
+| 5–6 copy + regenerate | S | |
+| 7 parallel run | 1 wk elapsed | |
+| 8 write-path pilot | S | |
+| 9 cutover | 1 day + event-day watch | |
+| 10 decommission | S | after ≥ 4 weeks |
+
+Roughly **5–7 working weeks** of effort plus ~6 weeks elapsed for the parallel run
+and stability window. Avoid scheduling steps 7–9 within two weeks of a big event.

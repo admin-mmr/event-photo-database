@@ -197,6 +197,12 @@ credentials~~ (done 2026-09-26), the `indexerJob.ts` job-trigger interface,
 `uploadDispatch.ts` (Cloud Tasks → Storage Queue) and the pino→Azure Monitor
 severity mapping.
 
+**Update 2026-12-02:** the plan's **§6** is now the current word — a parity
+matrix mapping every `CLAUDE.md` invariant to its Azure mechanism and test, eleven
+new gaps (G1–G11) from the features added since September, decisions D11–D13
+(dedicated storage accounts, long work as Jobs, the GCP shell keeps billing for
+reCAPTCHA), and a ten-step migration runbook with a gate per step.
+
 ### 5.0 If Azure is the target, converge with `trailhead` — but do NOT merge the repos
 
 `github.com/admin-mmr/trailhead` (local: `../trailhead`) is MMR's Azure platform
@@ -389,7 +395,7 @@ guesses):
 | [FINDME_SELFIE_QUALITY_HANDOFF.md](FINDME_SELFIE_QUALITY_HANDOFF.md) | Newest session state, provisional constants, process traps |
 | [VIDEO_FRAME_EXTRACTION_DEV_PLAN.md](VIDEO_FRAME_EXTRACTION_DEV_PLAN.md) · [VIDEO_FRAME_EXTRACTION_PHASE0.md](VIDEO_FRAME_EXTRACTION_PHASE0.md) | Video → stills research, harness, measurements |
 | [HUMAN_REVIEW_LOOP_PLAN.md](HUMAN_REVIEW_LOOP_PLAN.md) | Member review links (proposed, unbuilt) |
-| [AZURE_MIGRATION_DEV_PLAN.md](AZURE_MIGRATION_DEV_PLAN.md) | Azure audit + phases (dormant) |
+| [AZURE_MIGRATION_DEV_PLAN.md](AZURE_MIGRATION_DEV_PLAN.md) | Azure audit, parity matrix + migration runbook (§6, 2026-12-02) |
 | [EVAL_FEEDBACK_LOOP.md](EVAL_FEEDBACK_LOOP.md) | How feedback becomes labels; judged-precision semantics + evidence bar |
 
 **Runbooks / ops — read when doing that thing**
