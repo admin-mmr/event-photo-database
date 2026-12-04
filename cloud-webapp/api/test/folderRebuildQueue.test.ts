@@ -16,6 +16,11 @@ const state = vi.hoisted(() => {
     publicRefreshed: 0,
     onRebuild: null as null | (() => void),
     seenAttempts: [] as number[],
+    /** Every call to rebuildEventFoldersResumable, with what it was given. */
+    resumableCalls: [] as Array<{ id: string; photos: boolean; kinds: string[]; cursor?: unknown; deadlineMs: number }>,
+    /** Scripted outcomes for rebuildEventFoldersResumable (shifted per call);
+     *  empty = complete normally. */
+    resumableScript: [] as Array<{ completed: false; cursor: Record<string, unknown>; progressed: boolean }>,
     clone: <T>(o: T): T => JSON.parse(JSON.stringify(o)) as T,
     applyUpdate(cur: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> {
       const out: Record<string, unknown> = { ...cur };
@@ -52,20 +57,29 @@ vi.mock('../src/services/specialFoldersService.js', () => ({
     };
   },
   countEventMedia: async (_id: string) => ({ photos: 339, videos: 5, media: 344 }),
-  rebuildEventVideoFolders: async (id: string) => {
-    state.rebuilt.push(`videos:${id}`);
-    return { ok: true, scopesProcessed: 2, foldersTouched: 2, shortcutsCreated: 5, shortcutsExisting: 0, filesScanned: 5, warnings: [] };
-  },
-  rebuildEventAlbumFolders: async (id: string) => {
-    if (state.failOn.has(`albums:${id}`)) throw new Error(`albums boom ${id}`);
-    state.rebuilt.push(`albums:${id}`);
-    return { ok: true, scopesProcessed: 2, foldersTouched: 2, shortcutsCreated: 9, shortcutsExisting: 0, filesScanned: 9, warnings: [] };
-  },
-  rebuildAllSpecialFoldersForEvent: async (id: string) => {
-    state.onRebuild?.();
-    if (state.failOn.has(id)) throw new Error(`boom ${id}`);
-    state.rebuilt.push(id);
-    return { photos: { ok: true, message: '' }, scopes: [] };
+  // 'videos-albums' batches call it with photos:true; the full batch's videos /
+  // albums steps call it with one kind each.
+  rebuildEventFoldersResumable: async (
+    id: string,
+    opts: { photos: boolean; kinds: string[]; cursor?: unknown; deadlineMs: number },
+  ) => {
+    state.resumableCalls.push({ id, ...state.clone(opts) });
+    const label = opts.photos ? id : `${opts.kinds.join('+')}:${id}`;
+    if (opts.photos) state.onRebuild?.();
+    if (state.failOn.has(label)) throw new Error(opts.photos ? `boom ${id}` : `${opts.kinds[0]} boom ${id}`);
+    const agg = (n: number) => ({
+      ok: true,
+      scopesProcessed: 2,
+      foldersTouched: 2,
+      shortcutsCreated: n,
+      shortcutsExisting: 0,
+      filesScanned: n,
+      warnings: [],
+    });
+    const scripted = state.resumableScript.shift();
+    if (scripted) return { ...scripted, agg: agg(1) };
+    state.rebuilt.push(label);
+    return { completed: true, cursor: {}, progressed: true, agg: agg(opts.kinds[0] === 'videos' ? 5 : 9) };
   },
   migrateEventPhotoShortcutsToFiles: async (id: string) => {
     state.rebuilt.push(id);
@@ -140,6 +154,8 @@ describe('folderRebuildQueue', () => {
     state.publicRefreshed = 0;
     state.onRebuild = null;
     state.seenAttempts.length = 0;
+    state.resumableCalls.length = 0;
+    state.resumableScript.length = 0;
   });
 
   it('drains an all-events batch to done and refreshes the public index once', async () => {
@@ -366,5 +382,129 @@ describe('folderRebuildQueue', () => {
     expect(albums?.error).toContain('albums boom e1');
     // Photos / videos / public still completed despite the album failure.
     expect(steps.find((s) => s.key === 'public')?.status).toBe('done');
+  });
+
+  // ── Resumable work: hand back before the request timeout, resume next drain ──
+  // 2026-11-30: the NYC Marathon's Videos+Albums needed more than one 1800s
+  // request; nothing was saved between attempts, so all three restarted from the
+  // top, died at 1800s, and the batch abandoned the event.
+
+  const cursorAt = { photosDone: true, next: { clubName: 'Misty_Mountain', tag: '', kind: 'albums' } };
+
+  it('gives each event a work deadline well inside the request timeout', async () => {
+    expect(q.WORK_BUDGET_MS).toBeLessThan(1_800_000 - 5 * 60_000);
+    await q.enqueueRebuild('videos-albums', ['e1'], { createdBy: 'admin@x' });
+    const before = Date.now();
+    await q.drainRebuildQueue(60_000, 1234);
+    const call = state.resumableCalls[0]!;
+    expect(call.photos).toBe(true);
+    expect(call.kinds).toEqual(['videos', 'albums']);
+    expect(call.deadlineMs).toBeGreaterThanOrEqual(before + 1234);
+    expect(call.deadlineMs).toBeLessThanOrEqual(Date.now() + 1234);
+  });
+
+  it('hands an unfinished event back to the front of the queue and resumes it from its cursor', async () => {
+    state.resumableScript.push({ completed: false, cursor: cursorAt, progressed: true });
+    const { id } = await q.enqueueRebuild('videos-albums', ['e1', 'e2'], { createdBy: 'admin@x' });
+
+    const tick1 = await q.drainRebuildQueue(60_000);
+    expect(tick1.finished).toBe(false);
+    expect(tick1.failed).toBe(0);
+    let batch = await q.getBatch(id);
+    // Back at the FRONT (ahead of e2), not in flight, not failed, place saved.
+    expect(batch?.pending).toEqual(['e1', 'e2']);
+    expect(batch?.inProgress).toEqual([]);
+    expect(batch?.failed).toEqual([]);
+    expect(batch?.resume?.e1).toEqual({ cursor: cursorAt, stalls: 0, yields: 1 });
+    // The drain stopped after the hand-back instead of claiming e2 too.
+    expect(state.resumableCalls.map((c) => c.id)).toEqual(['e1']);
+
+    const tick2 = await q.drainRebuildQueue(60_000);
+    expect(tick2.finished).toBe(true);
+    expect(state.resumableCalls[1]).toMatchObject({ id: 'e1', cursor: cursorAt });
+    expect(state.resumableCalls[2]?.cursor).toBeUndefined(); // e2 starts fresh
+    batch = await q.getBatch(id);
+    expect(batch?.done).toEqual(['e1', 'e2']);
+    expect(batch?.resume).toEqual({});
+  });
+
+  it('a hand-back is not an attempt: a new claim starts again at attempt 1', async () => {
+    state.resumableScript.push({ completed: false, cursor: cursorAt, progressed: true });
+    await q.enqueueRebuild('videos-albums', ['e1'], { createdBy: 'admin@x' });
+    await q.drainRebuildQueue(60_000);
+    state.onRebuild = () => {
+      const inFlight = state.docs.get('b1')?.inProgress as Array<{ attempts?: number }>;
+      state.seenAttempts.push(inFlight[0]?.attempts ?? -1);
+    };
+    await q.drainRebuildQueue(60_000);
+    expect(state.seenAttempts).toEqual([1]);
+  });
+
+  it('fails an event that keeps handing back without progress, and progress resets the count', async () => {
+    const stuck = { completed: false as const, cursor: cursorAt, progressed: false };
+    // Two stalls, one productive hand-back (resets), then MAX_ATTEMPTS stalls.
+    state.resumableScript.push(stuck, stuck, { ...stuck, progressed: true });
+    for (let i = 0; i < q.MAX_ATTEMPTS; i++) state.resumableScript.push(stuck);
+    const { id } = await q.enqueueRebuild('videos-albums', ['e1'], { createdBy: 'admin@x' });
+
+    for (let i = 0; i < 2 + 1 + q.MAX_ATTEMPTS - 1; i++) {
+      await q.drainRebuildQueue(60_000);
+      expect((await q.getBatch(id))?.failed).toEqual([]);
+    }
+    const last = await q.drainRebuildQueue(60_000);
+    expect(last.finished).toBe(true);
+    const batch = await q.getBatch(id);
+    expect(batch?.failed.map((f) => f.eventId)).toEqual(['e1']);
+    expect(batch?.failed[0]?.error).toContain(`no progress in ${q.MAX_ATTEMPTS} drains`);
+    expect(batch?.failed[0]?.error).toContain('Misty_Mountain/(no tag) albums');
+    expect(batch?.resume).toEqual({});
+  });
+
+  it('keeps the saved place when a drain dies mid-resume (lease reclaim)', async () => {
+    const stale = new Date(Date.now() - q.LEASE_MS - 60_000).toISOString();
+    state.docs.set('b1', {
+      kind: 'videos-albums',
+      status: 'running',
+      total: 1,
+      pending: [],
+      inProgress: [{ eventId: 'e1', startedAt: stale, attempts: 1 }],
+      done: [],
+      failed: [],
+      resume: { e1: { cursor: cursorAt, stalls: 0, yields: 2 } },
+      refreshPublic: false,
+      createdBy: 'admin@x',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: stale,
+    });
+    await q.drainRebuildQueue(60_000);
+    expect(state.resumableCalls[0]?.cursor).toEqual(cursorAt);
+    expect((await q.getBatch('b1'))?.done).toEqual(['e1']);
+  });
+
+  it('resumes a handed-back full-batch step from its cursor', async () => {
+    const stepCursor = { next: { clubName: 'Misty_Mountain', tag: 'mile5', kind: 'albums' } };
+    const { id } = await q.enqueueFullRebuild('e1', { createdBy: 'admin@x' });
+    // Mark count/photos/videos done so the albums step is the next to run.
+    const doc = state.docs.get(id)!;
+    doc.steps = (doc.steps as Array<Record<string, unknown>>).map((s) =>
+      ['count', 'photos', 'videos'].includes(s.key as string) ? { ...s, status: 'done' } : s,
+    );
+    state.resumableScript.push({ completed: false, cursor: stepCursor, progressed: true });
+
+    const tick1 = await q.drainRebuildQueue(60_000);
+    expect(tick1.finished).toBe(false);
+    let steps = (await q.getBatch(id))?.steps ?? [];
+    const albums = steps.find((s) => s.key === 'albums');
+    expect(albums?.status).toBe('pending');
+    expect(albums?.cursor).toEqual(stepCursor);
+    expect(albums?.note).toContain('resuming at Misty_Mountain/mile5 albums');
+    expect(steps.find((s) => s.key === 'public')?.status).toBe('pending');
+
+    const tick2 = await q.drainRebuildQueue(60_000);
+    expect(tick2.finished).toBe(true);
+    expect(state.resumableCalls[1]).toMatchObject({ kinds: ['albums'], cursor: stepCursor, photos: false });
+    steps = (await q.getBatch(id))?.steps ?? [];
+    expect(steps.every((s) => s.status === 'done')).toBe(true);
+    expect(state.publicRefreshed).toBe(1);
   });
 });

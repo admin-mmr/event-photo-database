@@ -859,6 +859,29 @@
     rebuild (each slowing the rest via the Drive pacing gate, and racing to make
     duplicate managed folders) and 28 drains in 4h died at the ceiling. A claim
     counts its attempts and fails after `MAX_ATTEMPTS` (3) instead of looping.
+  - **One event can outgrow one request, so the Videos/Album work RESUMES.**
+    The NYC Marathon's Videos+Albums needed more than 1800s; nothing was saved
+    between attempts, so on 2026-11-30 all three restarted from Photos_NNN, died
+    at exactly 1800s, and the batch abandoned the event.
+    `rebuildEventFoldersResumable` now runs Photos_NNN once, then each
+    (club, tag, kind) unit in code-point order, checking a deadline before each
+    unit and inside the shortcut loop. After `WORK_BUDGET_MS` (15 min) the drain
+    saves a cursor and HANDS THE EVENT BACK to the front of `pending` (a 'full'
+    batch: the step back to `pending`). Keep these:
+    - **A hand-back must happen before the request timeout** — a killed request
+      saves nothing. Keep `WORK_BUDGET_MS` well under 1800s.
+    - **A hand-back is not an attempt.** Attempts count drains that DIED; a
+      re-claim after a hand-back starts at 1. Only `MAX_ATTEMPTS` hand-backs in a
+      row with no progress (no unit finished, no shortcut made) fail the event.
+    - **The cursor names the unit, it is not an index**, so it still lands
+      correctly when a club or tag folder appears or vanishes between drains.
+    - **Shortcuts already made ARE the progress inside a unit**: a resumed unit
+      re-walks its folder but links only what is missing.
+    - The cursor lives in the batch doc (`resume[eventId]`, or the step's
+      `cursor`), written without `undefined` fields, and survives a lease
+      reclaim. index-scan still calls the one-shot
+      `rebuildAllSpecialFoldersForEvent` inline for changed events — fine for
+      the few files an upload adds, not for a from-scratch rebuild.
   - **A long Drive operation outlives its token.** Callers mint one token and pass
     it to every call; the cache can hand out one with 5 min left. `driveFetch`
     sends the live token for the same identity (`currentDwdToken`) and retries a
