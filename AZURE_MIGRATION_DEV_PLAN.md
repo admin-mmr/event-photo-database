@@ -1111,28 +1111,58 @@ Each was added to GCP after the September plan and has no Azure path yet.
   queue consumer max replicas, staging lifecycle 30 d, managed folders off,
   per-link limit, matcher `minReplicas=1` window, budget alert. Same "documented
   exception, removed by `down`" rule.
-- **G11 — indexer sizing for 100k+ events** (extends ROADMAP §5.1). GCP now runs
-  8 vCPU / 32 GiB / 24 h. Consumption tops out at 4 vCPU / 8 GiB, which a
-  NYC-Marathon-size store cannot fit in memory. Checkpointing fixed the timeout
-  half. The memory half is **resolved in the step 0 findings (§6.5)**: Consumption
-  for normal events, plus an event-only environment with an E-series profile, created
-  by `event-scale.sh up` and deleted by `down`. The Dedicated plan management fee is
-  confirmed and is charged per environment, so it must never be added to the main
-  environment.
+- **G11 — indexer sizing for big events** (extends ROADMAP §5.1). GCP runs
+  8 vCPU / 32 GiB / 24 h; Consumption tops out at 4 vCPU / 8 GiB. Against the
+  real benchmark (NYC 2026 ~27k photos, ~930 MiB store; 2× for 2027, D11) that is
+  enough, and checkpoints absorb the longer wall-clock. **Resolved by D14 in §6.5
+  step 0: Consumption only, no Dedicated or E-series profile.** The whole-store
+  memory fix (ROADMAP §3.1) is needed only for an event past ~150k photos.
 
 ### 6.4 New decisions
 
-**D11 — A dedicated storage account for Find-Me** (reverses AZ0's "reuse
-`mmrunnersstorage`"; **needs owner confirmation**). Three settings this app depends
-on are **per account** on Azure, not per container: CORS rules, blob soft delete,
-and the lifecycle policy document. Sharing `mmrunnersstorage` means the photo app's
-CORS opens the account that holds member profile photos and payment screenshots,
-the derivatives "soft delete OFF" setting would also remove soft delete from those
-member files, and egress for photos is not separable on the bill. A second account
-in `mmr-resources` (East US) keeps the "no new resource groups" rule and costs
-nothing idle. Two accounts would make the parity matrix match GCP exactly:
-`mmrphotosderiv` (soft delete off, Cool/Cold lifecycle, CORS for the SWA origin)
-and `mmrphotosstaging` (soft delete on, 7 d / 30 d lifecycle, CORS for uploads).
+**D11 — Two dedicated storage accounts for Find-Me, sized to the NYC Marathon
+2026 benchmark** (reverses AZ0's "reuse `mmrunnersstorage`"; revised 2026-12-04 under
+D14; **needs owner confirmation**).
+
+*Why separate accounts.* Three settings this app depends on are **per account** on
+Azure, not per container: CORS rules, blob soft delete, and the lifecycle policy.
+Sharing `mmrunnersstorage` would open the account holding member profile photos and
+payment screenshots to the photo app's CORS, strip soft delete from those member
+files, and mix photo egress into one bill line. A storage account costs nothing
+idle, so this is free and stays inside `mmr-resources` (East US, no new resource
+group).
+
+| Account | Containers | Soft delete | Lifecycle | CORS | Mirrors on GCP |
+|---|---|---|---|---|---|
+| `mmrphotosderiv` | `derivatives` (orig/web/thumb, embeddings, outfit, checkpoints, eval) | **off** | Hot → Cool after 30 days without a read → **Cold** after 90; never Archive (offline) | SWA origin, `GET`/`HEAD` | derivatives bucket: soft delete off, Autoclass |
+| `mmrphotosstaging` | `staging` (volunteer uploads), `uploads` (Find-Me selfies) | **on, 7 d** | staging: delete at 14 d (30 d during `event-scale up`); uploads: delete at 90 d (the retention sweep still enforces 30 d for minors) | SWA origin, `PUT` for uploads | staging + uploads buckets |
+
+Both accounts: **Standard LRS** (GRS doubles the storage price and everything in
+`derivatives` regenerates from Drive), **TLS 1.2, no public blob access** (all reads
+by SAS), **egress metered per account** so the $10 budget can watch photos on their
+own, and the lifecycle tiering keyed on **last access** (turn on last-access
+tracking), which is the closest match to Autoclass.
+
+*Sizing — benchmark NYC Marathon 2026, plan for 2× in 2027* (figures recorded
+during the event; re-measure with `gcloud storage du` before step 7):
+
+| | NYC 2026 (measured) | NYC 2027 (2×) | Whole account, end of 2027 |
+|---|---|---|---|
+| Photos | ~27k | ~55k | — |
+| Live derivative bytes | ~170 GiB (~6 MB orig + web/thumb) | ~340 GiB | ~1 TiB (338 GiB today + ~2× this year's intake) |
+| Embedding store | ~930 MiB | ~1.9 GiB | — |
+| Originals downloaded, event week | 200 GiB | ~400 GiB | — |
+
+| Cost line (East US list) | 2027 estimate |
+|---|---|
+| Storage, ~1 TiB mostly Cold ($0.0036) with the current year in Hot/Cool | ~$4–8/mo by year end; ~$2–4 early in the year |
+| Egress, normal month (under 100 GB free) | $0 |
+| Egress, NYC month (~400 GiB − 100 GB free, × $0.08) | **~$25 once** |
+| Cold/Cool read and early-delete fees (old events are rarely read) | cents; verify read-fee rates in step 3 |
+| **Year total** | **~$75–110**, i.e. 4–6% of the $2,000 grant |
+
+Egress on the NYC day is the biggest storage line, and the existing rule (the
+lightbox never downloads an original to *display* it) is what keeps it this small.
 
 **D12 — On Azure, anything that can run longer than ~4 minutes is a Job, not an
 HTTP request.** GCP stretched the api request timeout to 1800 s for the upload
@@ -1195,19 +1225,18 @@ by the hour while idle. Concretely:
 
   | Line | Price | Expected |
   |---|---|---|
-  | Blob storage, ~338 GiB live after NYC (CLAUDE.md) | Hot $0.0208, Cool $0.0152, **Cold $0.0036** per GB-month | ~$1.50–3/mo with lifecycle sending unread objects to Cold |
-  | Egress (originals via SAS) | **first 100 GB/mo free**, then $0.08/GB | $0 most months; a big event day can pass 100 GB |
+  | Blob storage, 338 GiB today → ~1 TiB by end of 2027 (D11 sizing) | Hot $0.0208, Cool $0.0152, **Cold $0.0036** per GB-month | ~$2–4/mo now, ~$4–8/mo by end of 2027 |
+  | Egress (originals via SAS) | **first 100 GB/mo free**, then $0.08/GB | $0 most months; ~$25 in the NYC month at 2× |
   | Blob transactions, Storage Queue | per 10k ops | cents |
 
-  That is **~$2–5 a month in a normal month, ≈ $25–60 a year**, about 1–3% of the
-  grant. A big-event month adds egress past 100 GB at $0.08/GB.
+  That is **~$2–8 a month in a normal month and ~$75–110 for 2027** including the
+  NYC month, about 4–6% of the grant.
 - **The compute budget, so nobody is surprised:** the free grant is 180,000
   vCPU-s + 360,000 GiB-s per month, shared by every app and job. At the GCP-measured
   ~3.9 vCPU-s per newly indexed photo (55.6 min × 8 vCPU / 6,914 photos; re-measure
-  on Azure), indexing alone can take **~40k new photos a month** for free. A
-  NYC-size month will pass that, and the overage is billed at $0.000024/vCPU-s
-  (~$0.10 per 1,000 photos). That is small, but it is not zero; the budget alert
-  catches it.
+  on Azure), indexing alone can take **~40k new photos a month** for free. NYC 2026
+  (~27k) fits; NYC 2027 at 2× (~55k ≈ 215k vCPU-s) passes it by about 35k vCPU-s,
+  roughly **$1–2** at $0.000024/vCPU-s. The budget alert catches it.
 - **Budget guardrail:** a budget of **$10/month** with alerts at 50/80/100%,
   replacing the $80 one, so anything leaving the free tier is noticed the same day.
 
@@ -1258,10 +1287,12 @@ starts.
 1. **All events:** Consumption, 4 vCPU / 8 GiB, `INDEX_CONCURRENCY=4` (the proven
    pairing; drop to 2–3 if a big store OOMs), `replicaTimeout` 86400, retry ≥ 1.
    Checkpoints make a slow or interrupted run resume instead of restarting.
-2. **A 100k+ photo event needs a code change before it runs on Azure:** the indexer
-   must stop holding the whole event store in memory (the open ROADMAP §3.1 item).
-   GCP hid this with 32 GiB; Azure's 8 GiB cannot. Once memory no longer scales with
-   the event's total photos, size is a matter of wall-clock, which checkpoints absorb.
+2. **Benchmark (D11): NYC 2027 at 2× = ~55k photos, ~1.9 GiB store.** That should
+   fit in 8 GiB (store + models + the write copy), so **no code change is needed
+   for the planned size**. Prove it in step 6 by re-indexing the NYC event and
+   reading the replica's peak memory. The whole-store fix (ROADMAP §3.1) becomes
+   necessary only past roughly 150k photos in one event; the matcher's two-copy
+   reload (~4 GiB at 2×) fits too.
 3. The Dedicated E-series and Flexible options from the step 0 findings are
    **rejected**. The management fee alone (~$73/month) is more than this whole
    footprint should cost.
