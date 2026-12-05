@@ -1122,7 +1122,7 @@ Each was added to GCP after the September plan and has no Azure path yet.
 
 **D11 — Two dedicated storage accounts for Find-Me, sized to the NYC Marathon
 2026 benchmark** (reverses AZ0's "reuse `mmrunnersstorage`"; revised 2026-12-04 under
-D14; **needs owner confirmation**).
+D14; **approved by the owner 2026-12-05**).
 
 *Why separate accounts.* Three settings this app depends on are **per account** on
 Azure, not per container: CORS rules, blob soft delete, and the lifecycle policy.
@@ -1245,7 +1245,7 @@ by the hour while idle. Concretely:
 Each step has a gate; don't start the next until it passes. GCP stays primary and
 the sole Sheet writer until step 9.
 
-**Step 0 — Decide (1 day, owner).** *(D14 settled 2026-12-04: free tier only.)* Confirm D11 (dedicated storage accounts), D12
+**Step 0 — Decide (1 day, owner).** *(D14 settled 2026-12-04: free tier only. D11 approved 2026-12-05: two storage accounts, sized to NYC 2026 × 2.)* Confirm D12
 (jobs for long work), the indexer sizing option for big events (G11), and Cosmos
 free tier over MySQL (AZ0 already says Cosmos). Verify the three Azure facts this
 plan rests on against current docs: the ACA HTTP request timeout, the
