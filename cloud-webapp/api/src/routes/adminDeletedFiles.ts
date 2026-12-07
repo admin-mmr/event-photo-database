@@ -20,16 +20,15 @@ import { requireAuth } from '../middleware/auth.js';
 import { allowCronOrAdmin } from '../middleware/cronAuth.js';
 import { attachRole, requireAnyAdmin } from '../middleware/rbac.js';
 import { recordAudit } from '../services/auditStore.js';
-import { deleteFilePermanently, trashFile, untrashFile } from '../services/driveService.js';
+import { trashFile, untrashFile } from '../services/driveService.js';
 import {
-  findExpired,
   listDeleted,
-  markPurged,
   markRestored,
   recordSoftDelete,
 } from '../services/deletedFilesStore.js';
 import { removeShortcutsForTargets } from '../services/specialFoldersService.js';
 import { tryRebuildPublicFolderIndex } from '../services/publicFolderIndexService.js';
+import { runDeletedFilesPurge } from '../services/deletedFilesPurgeService.js';
 import { actor, effectiveClubScope, handleStoreError, masterSheetId } from './adminShared.js';
 
 export const adminDeletedFilesRouter = Router();
@@ -147,27 +146,7 @@ adminDeletedFilesRouter.post('/admin/deleted-files/purge', allowCronOrAdmin, asy
       res.status(503).json({ ok: false, error: 'not_configured', message: 'MASTER_SPREADSHEET_ID is not set' });
       return;
     }
-    const expired = await findExpired(sid, env.SOFT_DELETE_RETENTION_DAYS);
-    let purged = 0;
-    let failed = 0;
-    for (const rec of expired) {
-      try {
-        await deleteFilePermanently(rec.driveFileId);
-        await markPurged(sid, rec.deleteId);
-        await recordAudit(sid, {
-          actorEmail: 'system',
-          action: 'FILE_PURGED',
-          resourceType: 'other',
-          resourceId: rec.driveFileId,
-          details: { deleteId: rec.deleteId, retentionDays: env.SOFT_DELETE_RETENTION_DAYS },
-        });
-        purged += 1;
-      } catch (err) {
-        logger.warn({ err, deleteId: rec.deleteId }, 'purge of one file failed (continuing)');
-        failed += 1;
-      }
-    }
-    logger.info({ purged, failed, candidates: expired.length }, 'deleted-files purge run');
+    const { purged, failed } = await runDeletedFilesPurge(sid);
     const body: PurgeResponse = { ok: true, purged, failed };
     res.json(body);
   } catch (err) {

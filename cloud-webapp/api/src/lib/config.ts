@@ -173,6 +173,9 @@ const EnvSchema = z.object({
   // name is UPLOAD_TASKS_QUEUE), e.g. https://mmrphotosstaging.queue.core.windows.net.
   // Ignored on GCP. See lib/tasks/storageQueue.ts.
   AZURE_QUEUE_ACCOUNT_URL: z.string().optional(),
+  // Azure upload-copy job: messages one execution takes (jobs/uploadCopyConsumer.ts).
+  // 1 = one batch per execution, the KEDA default; raise only with memory to match.
+  UPLOAD_COPY_MESSAGES_PER_RUN: z.coerce.number().int().min(1).max(32).default(1),
 
   // ── Find Me search (dev plan M2) ──────────────────────────────────────
   // Base URL of the private matcher Cloud Run service. Empty until the
