@@ -1,5 +1,7 @@
 # Development Plan — Migrate gas-app Functions into cloud-webapp (then azure-webapp)
 
+> **Note (2026-12-06):** `azure-webapp/` mentioned below was deleted; the Azure target is now `cloud-webapp/` with `CLOUD_PROVIDER=azure` (see `AZURE_MIGRATION_DEV_PLAN.md` §6).
+
 **Project:** 湘舍动公益文件系统 (Event Photo Database)
 **Prepared for:** IT Department, Youth4AM / mmrunners
 **Date:** June 21, 2026

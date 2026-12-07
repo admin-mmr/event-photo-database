@@ -3,9 +3,9 @@ name: cloud-webapp CI
 on:
   push:
     branches: [main]
-    paths: ['cloud-webapp/**', 'azure-webapp/infra/**', '.github/workflows/ci.yml']
+    paths: ['cloud-webapp/**', '.github/workflows/ci.yml']
   pull_request:
-    paths: ['cloud-webapp/**', 'azure-webapp/infra/**', '.github/workflows/ci.yml']
+    paths: ['cloud-webapp/**', '.github/workflows/ci.yml']
 
 defaults:
   run:
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: cloud-webapp/.nvmrc
-      - run: node azure-webapp/infra/scripts/generate-cosmos-indexes.mjs --check
+      - run: node cloud-webapp/infra/azure/scripts/generate-cosmos-indexes.mjs --check
 
   matcher:
     runs-on: ubuntu-latest

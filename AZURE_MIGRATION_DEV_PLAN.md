@@ -10,7 +10,7 @@ outfit-tagger, calibration job, storage-class/soft-delete/AR settings). **Read
 §6 first**: how the two clouds are kept running *exactly* the same logic (§6.2),
 the new parity gaps that audit found (§6.3), and the step-by-step migration
 runbook (§6.5). Where §6 and §1–§5 disagree, §6 wins.
-**Companion docs:** `azure-webapp/AZURE.md` (service mapping), `azure-webapp/AZURE_MIGRATION_PROGRESS.md` (pilot checklist), `Azure_vs_GCP_Cost_Model.xlsx` (cost rationale), `CUTOVER_RUNBOOK.md` (GAS cutover, in flight).
+**Companion docs:** `azure-webapp/AZURE.md` (service mapping) and `azure-webapp/AZURE_MIGRATION_PROGRESS.md` (pilot checklist) were deleted with the fork in step 1 (2026-12-06; read them with `git show 030dae8:azure-webapp/AZURE.md`), `Azure_vs_GCP_Cost_Model.xlsx` (cost rationale), `CUTOVER_RUNBOOK.md` (GAS cutover, in flight).
 **Why Azure:** the org's Microsoft nonprofit grant ($2,000/yr, recurring) covers the projected workload ~80× over; existing Azure spend is ~$65/mo with a <$100/mo total ceiling. The GCP stack currently rides temporary credits. Azure egress is also cheaper (first 100 GB/mo free).
 
 ---
@@ -245,11 +245,10 @@ untested.
 
 ### 1.7.6 Cosmos index policy — regenerated, and now generated (2026-07-28)
 
-`azure-webapp/infra/cosmos-indexes.json` is derived from
+`cloud-webapp/infra/azure/cosmos-indexes.json` is derived from
 `cloud-webapp/infra/firestore.indexes.json` by
-`azure-webapp/infra/scripts/generate-cosmos-indexes.mjs`, and CI fails on drift
-(`--check`, wired into `ci.yml`; the workflow's path filter now includes
-`azure-webapp/infra/**`). Hand-maintaining it is what produced the 3-vs-12 gap.
+`cloud-webapp/infra/azure/scripts/generate-cosmos-indexes.mjs`, and CI fails on drift
+(`--check`, wired into `ci.yml`). (Moved from `azure-webapp/infra/` in step 1, 2026-12-06.) Hand-maintaining it is what produced the 3-vs-12 gap.
 
 It went from **3 composite indexes on one container → 12 across seven**
 (`photos`, `users`, `clubs`, `uploadLinks`, `auditLog`, `folderRebuildBatches`,
@@ -961,7 +960,7 @@ parallelizable and deployable to GCP incrementally (no long-lived branch).
 |---|---|
 | Seams (AZ1/AZ2) | ✅ db (`lib/db/`, Cosmos impl), storage (`lib/storage/`, Blob impl), Google credentials (`lib/googleCredentials.ts`, and `indexer/drive.py` key path), `CLOUD_PROVIDER` switch. The api's `.eslintrc.cjs` enforces the seam with `no-restricted-imports`. Every service added since September (upload sweep, checkpoints, outfit-tagger store) went through the seams — **no new direct SDK import outside `lib/`**. |
 | AZ1 stragglers | ⬜ still the same three: `indexerJob.ts` (POSTs `run.googleapis.com/v2`), `uploadDispatch.ts` (POSTs `cloudtasks.googleapis.com/v2`), logger `severity` mapping. |
-| D10 layout | ⬜ **not executed**: `azure-webapp/` (the stale fork) still exists and `cloud-webapp/infra/azure/` does not. Do both before AZ3 so nobody edits the dead copy. |
+| D10 layout | ✅ **done 2026-12-06 (step 1)**: `azure-webapp/` deleted; its live files (Cosmos index policy + generator, access notes) moved to `cloud-webapp/infra/azure/`. |
 | AZ3 infra | ⬜ not started. The GCP side now has **9** scheduler jobs, 4 alert policies and 5 storage/registry settings scripts with no Azure counterpart (§6.4). |
 | Real subscription | ⬜ nothing has run against Azure yet. Still the main gap. |
 
@@ -1018,7 +1017,7 @@ different CPUs is not bit-identical; anything looser is a real difference).
 
 | Invariant (CLAUDE.md section) | GCP today | Azure | Pinned by |
 |---|---|---|---|
-| Zero idle cost | Cloud Run `min-instances=0`, CPU throttled | Container Apps `minReplicas=0`, Consumption plan; jobs instead of always-on | `assert-footprint.sh` |
+| Zero idle cost | Cloud Run `min-instances=0`, CPU throttled | Container Apps `minReplicas=0`, Consumption profile only, **no Dedicated profile and no warm window, ever** (D14); queue-triggered jobs instead of 2-minute crons | `assert-footprint.sh` |
 | Originals only via short-lived signed URLs, never streamed | V4 signed URL, 302 | user-delegation SAS (≤60 min), 302 | `download.test.ts`, contract `signReadUrl` |
 | Signed-URL `fetch().blob()` needs CORS | bucket CORS script | **account**-level Blob CORS, one merged rule set (see D11) | `assert-footprint.sh` + AZ4 smoke |
 | Derivatives storage class floor, no retrieval fees | Autoclass → Archive | Lifecycle → Cool 30d → **Cold** 90d. **Never Archive tier**: Azure Archive is *offline* (hours of rehydration), so a SAS to it fails; GCS Archive is online | lifecycle JSON + assert |
@@ -1031,7 +1030,7 @@ different CPUs is not bit-identical; anything looser is a real difference).
 | Never delete staged bytes on an unproven duplicate | GCS md5 | Blob has **no md5** for browser-committed blobs → G4 | G4 test |
 | Chunked uploads: chunk id = task name, dedupe on re-sent `/complete` | Cloud Tasks name 409 | Storage Queue has no names → dispatch ledger (G2) | `TaskQueue` contract |
 | Recovery chunks staggered by bytes | Cloud Tasks `scheduleTime` | Storage Queue `visibilityTimeout` on send (≤7 days) | `TaskQueue` contract |
-| Long machine work (≤1800 s) | api timeout 1800 s, asserted | **ACA ingress caps HTTP at 240 s** (verify) → run as Jobs (D12) | `assert-footprint.sh` |
+| Long machine work (≤1800 s) | api timeout 1800 s, asserted | **ACA ingress caps HTTP at 240 s** (confirmed, not configurable) → run as Jobs (D12) | `assert-footprint.sh` |
 | User-facing 60 s cutoff; matcher 50 s → 429 `matcher_warming_up` | Firebase Hosting | No Hosting proxy (D6), ACA 240 s; **keep 50 s / 429 unchanged** so the web client logic is identical | `warmRetry.ts` tests |
 | Matcher reload: metadata-only version check, background reload, pinned ranged download | GCS generation, parallel ranges | ETag check ✅; **ranged/pinned download missing** (G5) | `test_store.py` |
 | Indexer writes `.npy` then manifest LAST; checkpoints in own prefix | GCS | Blob, same order (BlobStore) | `test_job.py` |
@@ -1111,33 +1110,63 @@ Each was added to GCP after the September plan and has no Azure path yet.
   queue consumer max replicas, staging lifecycle 30 d, managed folders off,
   per-link limit, matcher `minReplicas=1` window, budget alert. Same "documented
   exception, removed by `down`" rule.
-- **G11 — indexer sizing for 100k+ events** (extends ROADMAP §5.1). GCP now runs
-  8 vCPU / 32 GiB / 24 h. Consumption tops out at 4 vCPU / 8 GiB, which a
-  NYC-Marathon-size store cannot fit in memory. Checkpointing fixed the timeout
-  half; the memory half needs a dedicated workload profile (D8/E-series) **only for
-  the indexer job, scaled to 0 nodes**. **Verify** whether the environment then
-  carries a fixed plan-management fee; if it does, that breaks zero-idle-cost and
-  the alternative is to run the indexer for big events as an Azure Container
-  Instance created per run.
+- **G11 — indexer sizing for big events** (extends ROADMAP §5.1). GCP runs
+  8 vCPU / 32 GiB / 24 h; Consumption tops out at 4 vCPU / 8 GiB. Against the
+  real benchmark (NYC 2026 ~27k photos, ~930 MiB store; 2× for 2027, D11) that is
+  enough, and checkpoints absorb the longer wall-clock. **Resolved by D14 in §6.5
+  step 0: Consumption only, no Dedicated or E-series profile.** The whole-store
+  memory fix (ROADMAP §3.1) is needed only for an event past ~150k photos.
 
 ### 6.4 New decisions
 
-**D11 — A dedicated storage account for Find-Me** (reverses AZ0's "reuse
-`mmrunnersstorage`"; **needs owner confirmation**). Three settings this app depends
-on are **per account** on Azure, not per container: CORS rules, blob soft delete,
-and the lifecycle policy document. Sharing `mmrunnersstorage` means the photo app's
-CORS opens the account that holds member profile photos and payment screenshots,
-the derivatives "soft delete OFF" setting would also remove soft delete from those
-member files, and egress for photos is not separable on the bill. A second account
-in `mmr-resources` (East US) keeps the "no new resource groups" rule and costs
-nothing idle. Two accounts would make the parity matrix match GCP exactly:
-`mmrphotosderiv` (soft delete off, Cool/Cold lifecycle, CORS for the SWA origin)
-and `mmrphotosstaging` (soft delete on, 7 d / 30 d lifecycle, CORS for uploads).
+**D11 — Two dedicated storage accounts for Find-Me, sized to the NYC Marathon
+2026 benchmark** (reverses AZ0's "reuse `mmrunnersstorage`"; revised 2026-12-04 under
+D14; **approved by the owner 2026-12-05**).
+
+*Why separate accounts.* Three settings this app depends on are **per account** on
+Azure, not per container: CORS rules, blob soft delete, and the lifecycle policy.
+Sharing `mmrunnersstorage` would open the account holding member profile photos and
+payment screenshots to the photo app's CORS, strip soft delete from those member
+files, and mix photo egress into one bill line. A storage account costs nothing
+idle, so this is free and stays inside `mmr-resources` (East US, no new resource
+group).
+
+| Account | Containers | Soft delete | Lifecycle | CORS | Mirrors on GCP |
+|---|---|---|---|---|---|
+| `mmrphotosderiv` | `derivatives` (orig/web/thumb, embeddings, outfit, checkpoints, eval) | **off** | Hot → Cool after 30 days without a read → **Cold** after 90; never Archive (offline) | SWA origin, `GET`/`HEAD` | derivatives bucket: soft delete off, Autoclass |
+| `mmrphotosstaging` | `staging` (volunteer uploads), `uploads` (Find-Me selfies) | **on, 7 d** | staging: delete at 14 d (30 d during `event-scale up`); uploads: delete at 90 d (the retention sweep still enforces 30 d for minors) | SWA origin, `PUT` for uploads | staging + uploads buckets |
+
+Both accounts: **Standard LRS** (GRS doubles the storage price and everything in
+`derivatives` regenerates from Drive), **TLS 1.2, no public blob access** (all reads
+by SAS), **egress metered per account** so the $10 budget can watch photos on their
+own, and the lifecycle tiering keyed on **last access** (turn on last-access
+tracking), which is the closest match to Autoclass.
+
+*Sizing — benchmark NYC Marathon 2026, plan for 2× in 2027* (figures recorded
+during the event; re-measure with `gcloud storage du` before step 7):
+
+| | NYC 2026 (measured) | NYC 2027 (2×) | Whole account, end of 2027 |
+|---|---|---|---|
+| Photos | ~27k | ~55k | — |
+| Live derivative bytes | ~170 GiB (~6 MB orig + web/thumb) | ~340 GiB | ~1 TiB (338 GiB today + ~2× this year's intake) |
+| Embedding store | ~930 MiB | ~1.9 GiB | — |
+| Originals downloaded, event week | 200 GiB | ~400 GiB | — |
+
+| Cost line (East US list) | 2027 estimate |
+|---|---|
+| Storage, ~1 TiB mostly Cold ($0.0036) with the current year in Hot/Cool | ~$4–8/mo by year end; ~$2–4 early in the year |
+| Egress, normal month (under 100 GB free) | $0 |
+| Egress, NYC month (~400 GiB − 100 GB free, × $0.08) | **~$25 once** |
+| Cold/Cool read and early-delete fees (old events are rarely read) | cents; verify read-fee rates in step 3 |
+| **Year total** | **~$75–110**, i.e. 4–6% of the $2,000 grant |
+
+Egress on the NYC day is the biggest storage line, and the existing rule (the
+lightbox never downloads an original to *display* it) is what keeps it this small.
 
 **D12 — On Azure, anything that can run longer than ~4 minutes is a Job, not an
-HTTP request.** GCP stretched the api request timeout to 1800 s for the upload
+HTTP request** (approved by the owner 2026-12-06). GCP stretched the api request timeout to 1800 s for the upload
 worker, folder rebuild and recovery chunks. ACA ingress caps HTTP requests well
-below that (documented as 240 s — **verify in AZ0**). The fix keeps the logic
+below that (**240 s, fixed — confirmed 2026-12-04**, §6.5 step 0). The fix keeps the logic
 identical: each long handler's body moves into a function
 (`processUploadChunk(payload)`, `drainFolderRebuild()`, `drainDuplicates()`,
 `sweepUploads()`, …) called by **both** the existing GCP route **and** a thin
@@ -1153,19 +1182,127 @@ Enterprise (API key, billed per assessment above the free tier). All are
 cloud-neutral Google APIs. The decommission checklist must say "delete compute and
 storage", never "detach billing".
 
+**D14 — Free tier only (owner decision, 2026-12-04).** The budget is the $2,000/yr
+Microsoft grant, and the goal is to stay inside free allowances. Nothing that bills
+by the hour while idle. Concretely:
+
+- **No Dedicated workload profile, ever** (the management fee is $0.10/h, ~$73/mo,
+  even at 0 nodes). Consumption profile only; cold starts are accepted.
+- **No warm windows.** `event-scale.sh`'s matcher `min-instances=1` does not carry
+  over: an idle replica counts against the free grant around the clock (a 2 vCPU
+  replica for a 3-day event burns ~518k vCPU-s, almost 3× the monthly 180k). The
+  50 s → 429 `matcher_warming_up` → automatic retry path is what absorbs a cold
+  start.
+- **No 2-minute cron Jobs.** On GCP a scheduler tick is an HTTP call that costs
+  milliseconds of api time. On Azure every scheduled Job execution starts a
+  container. At ~15 s × 0.25 vCPU per tick (estimate — measure it in step 3),
+  `duplicates-drain` and `folder-rebuild` at `*/2` would each use ~81k vCPU-s/month
+  doing nothing. Together that is ~90% of the free grant. So:
+  - **duplicates-drain, folder-rebuild → queue-triggered Jobs.** Creating a batch
+    enqueues a message; a KEDA `azure-queue` Job drains it and re-enqueues if work
+    remains. With nothing queued, nothing runs (the platform polls the queue for
+    free).
+  - **index-scan → queue-triggered too** (the `indexPendingAt` stamp also enqueues),
+    plus an **hourly** scheduled Job only for the Drive walk that backstops manual
+    Drive edits.
+  - Daily/hourly/monthly jobs (drive-sync, email-daily, deleted-purge, upload-sweep,
+    reference-retention, calibration) stay scheduled; they are cheap at that rate.
+  - The logic is unchanged (D12: same functions, different trigger). GCP keeps its
+    crons.
+- **Swap the paid add-ons for free equivalents:**
+
+  | Piece | Paid option | Free choice |
+  |---|---|---|
+  | Container registry | ACR Basic $0.1666/day (~$5/mo) | **GitHub Container Registry**: free for public images, and the repo is public (AGPL). ACA pulls with no credential. |
+  | Secrets | Key Vault (per-operation, pennies) | **Container Apps secrets** (free). The `SYNC_TRIGGER_TOKEN` + `_PREVIOUS` grace window works the same with two secrets. |
+  | Logs | Log Analytics $2.30/GB past 5 GB/mo free | Keep it, with a **daily cap** so it can never pass 5 GB/month. Lower api log volume (no per-request info lines) if the cap trips. |
+  | Alerts | Azure Monitor log-alert rules (billed per rule) | **The api emails alerts itself** through the existing Gmail DWD path when it logs an `alert:` field, rate-limited to one email per key per hour. Free, and identical on both clouds. |
+  | Database | Cosmos serverless | **Cosmos free tier** (1,000 RU/s + 25 GB, D5) |
+  | Web | SWA Standard | **SWA Free** (D6) |
+
+- **What cannot be free, and its size** (East US list prices, read 2026-12-04):
+
+  | Line | Price | Expected |
+  |---|---|---|
+  | Blob storage, 338 GiB today → ~1 TiB by end of 2027 (D11 sizing) | Hot $0.0208, Cool $0.0152, **Cold $0.0036** per GB-month | ~$2–4/mo now, ~$4–8/mo by end of 2027 |
+  | Egress (originals via SAS) | **first 100 GB/mo free**, then $0.08/GB | $0 most months; ~$25 in the NYC month at 2× |
+  | Blob transactions, Storage Queue | per 10k ops | cents |
+
+  That is **~$2–8 a month in a normal month and ~$75–110 for 2027** including the
+  NYC month, about 4–6% of the grant.
+- **The compute budget, so nobody is surprised:** the free grant is 180,000
+  vCPU-s + 360,000 GiB-s per month, shared by every app and job. At the GCP-measured
+  ~3.9 vCPU-s per newly indexed photo (55.6 min × 8 vCPU / 6,914 photos; re-measure
+  on Azure), indexing alone can take **~40k new photos a month** for free. NYC 2026
+  (~27k) fits; NYC 2027 at 2× (~55k ≈ 215k vCPU-s) passes it by about 35k vCPU-s,
+  roughly **$1–2** at $0.000024/vCPU-s. The budget alert catches it.
+- **Budget guardrail:** a budget of **$10/month** with alerts at 50/80/100%,
+  replacing the $80 one, so anything leaving the free tier is noticed the same day.
+
 ### 6.5 Migration runbook (the steps, in order)
 
 Each step has a gate; don't start the next until it passes. GCP stays primary and
 the sole Sheet writer until step 9.
 
-**Step 0 — Decide (1 day, owner).** Confirm D11 (dedicated storage accounts), D12
-(jobs for long work), the indexer sizing option for big events (G11), and Cosmos
-free tier over MySQL (AZ0 already says Cosmos). Verify the three Azure facts this
-plan rests on against current docs: the ACA HTTP request timeout, the
-Consumption-plan vCPU/memory ceiling, and dedicated-profile billing at 0 nodes.
+**Step 0 — Decide (1 day, owner). DONE 2026-12-06.** D14 (free tier only,
+2026-12-04), D11 (two storage accounts sized to NYC 2026 × 2, 2026-12-05) and D12
+(long work runs as Jobs, 2026-12-06) are approved by the owner. G11 is settled by
+D14 + the D11 benchmark (Consumption 4/8, no Dedicated profile), and the database
+is Cosmos free tier (D5). The three Azure facts were verified against current docs
+(findings below): the ACA HTTP request timeout, the Consumption-plan vCPU/memory
+ceiling, and dedicated-profile billing at 0 nodes.
 *Gate:* answers written into this file.
 
-**Step 1 — Clean the tree (S, ships on GCP).** Delete `azure-webapp/` (git history
+**Step 0 findings — Microsoft Learn, read 2026-12-04.** Two of the three facts are
+confirmed; the third was close, and has a cost catch.
+
+| # | Fact | Finding | Source |
+|---|---|---|---|
+| 1 | ACA HTTP request timeout | **Confirmed: 240 s, fixed.** The ingress settings have no timeout property, and no plan or profile is documented as changing it. **D12 stands.** | `container-apps/ingress-overview` (updated 2026-12-01) |
+| 2 | Consumption ceiling | **Confirmed: 4 vCPU / 8 GiB per replica**, memory fixed at 2 GiB per vCPU (16 sizes from 0.25/0.5 to 4/8). **A Consumption-only environment is capped lower, at 2 vCPU / 4 GiB**, so step 3 must create a **workload-profiles** environment. The Jobs pages state no separate ceiling (assumed the same; the step 3 scratch run confirms it). The **Flexible** profile (preview) allows 4 vCPU / **16 GiB** per replica. | `workload-profiles-overview` (2026-06-26), `containers` (2026-03-25) |
+| 3 | Dedicated profile billing at 0 nodes | **No compute charge at 0 instances** (billing is per running instance), **but** an environment with *any* Dedicated profile pays a fixed hourly **Dedicated plan management fee**, which by the page's wording applies even when the profile has 0 nodes. **Price: $0.10/hour in East US ≈ $2.40/day ≈ $73/month** (Azure Retail Prices API, meter "Dedicated Plan Management", read 2026-12-04). Dedicated compute on top is $0.057077 per vCPU-hour + $0.004978 per GiB-hour, so an 8 vCPU / 64 GiB node running costs ≈ $0.78/hour. The fee breaks zero-idle-cost if the profile stays in the main environment. | `container-apps/billing` (2026-03-25), `prices.azure.com` |
+
+Related facts found on the way, which change sizing and cost assumptions:
+
+- **Jobs `replicaTimeout` has no documented maximum or default.** Every example uses
+  1800. The page also says platform maintenance can interrupt long replicas, so keep
+  `replicaRetryLimit ≥ 1`; checkpoints make that safe. Set 86400 for the indexer in
+  the step 3 scratch run and confirm the API accepts it.
+- **The free grant is smaller than GCP's: 180,000 vCPU-s, 360,000 GiB-s and 2M
+  requests per subscription per month** (GCP's shared pool: 240k / 450k). The
+  request grant does not apply to Jobs (they have no ingress). Re-cost an event month
+  against that.
+- **Event-driven Jobs with an `azure-queue` scaler are documented** (min executions
+  0, 30 s default polling), with "typically" one event per execution. D12's upload
+  worker must therefore tolerate a batch of messages per execution. It already
+  does, because the md5 claim makes a double delivery harmless.
+- **Concurrent job replicas draw on a per-environment "Consumption Cores" quota**
+  with no documented default. Read it with `az containerapp env list-usages` in step
+  3 before trusting `event-scale.sh up` concurrency. A big event's queue fan-out at 4
+  vCPU each can hit it.
+
+**G11 resolved by D14 (owner, 2026-12-04): no dedicated pool, ever.** Every
+event, NYC-size included, runs on the Consumption profile; people wait for cold
+starts.
+
+1. **All events:** Consumption, 4 vCPU / 8 GiB, `INDEX_CONCURRENCY=4` (the proven
+   pairing; drop to 2–3 if a big store OOMs), `replicaTimeout` 86400, retry ≥ 1.
+   Checkpoints make a slow or interrupted run resume instead of restarting.
+2. **Benchmark (D11): NYC 2027 at 2× = ~55k photos, ~1.9 GiB store.** That should
+   fit in 8 GiB (store + models + the write copy), so **no code change is needed
+   for the planned size**. Prove it in step 6 by re-indexing the NYC event and
+   reading the replica's peak memory. The whole-store fix (ROADMAP §3.1) becomes
+   necessary only past roughly 150k photos in one event; the matcher's two-copy
+   reload (~4 GiB at 2×) fits too.
+3. The Dedicated E-series and Flexible options from the step 0 findings are
+   **rejected**. The management fee alone (~$73/month) is more than this whole
+   footprint should cost.
+
+**Step 1 — Clean the tree (S, ships on GCP). DONE 2026-12-06.** The four files still
+in use (`cosmos-indexes.json`, its generator that CI runs, and the two access notes
+code comments cite) moved to `cloud-webapp/infra/azure/`; the stale shell scripts
+were not carried over, because step 3 rewrites them for D11/D14 (old copies:
+`git show 030dae8:azure-webapp/infra/scripts/<name>`). Delete `azure-webapp/` (git history
 keeps it); create `cloud-webapp/infra/azure/{scripts,policies}` with the D10
 layout. Update ROADMAP/doc map links. *Gate:* `grep -r azure-webapp` finds only
 history notes.
@@ -1179,33 +1316,35 @@ nightly emulator job green, GCP prod unchanged for a week.
 **Step 3 — Infra as code (M).** `infra/azure/scripts/`, each idempotent and
 `create-or-update`, no `|| true`:
 
-1. `bootstrap.sh` — ACR (Basic), Container Apps environment (Consumption, existing
-   Log Analytics workspace), Cosmos (free tier, containers + per-container index
+1. `bootstrap.sh` — Container Apps environment (**workload-profiles type, Consumption
+   profile only**, existing Log Analytics workspace; images from GHCR, D14), Cosmos (free tier, containers + per-container index
    policies from `cosmos-indexes.json`, TTL on `rate_limits`), the two storage
-   accounts (D11) with containers `derivatives`, `staging`, `uploads`, Key Vault.
+   accounts (D11) with containers `derivatives`, `staging`, `uploads`, and the
+   Storage Queues for D12/D14 (upload copy, duplicates, folder rebuild, index).
 2. `provision-identities.sh` — user-assigned identities per service; Blob Data
    Contributor + Blob Delegator (api), Blob Data Reader (matcher), Contributor on
    the derivatives container (indexer, outfit-tagger), Cosmos Built-in Data
-   Contributor, Key Vault Secrets User, ACR Pull, the custom job-start role.
+   Contributor, Storage Queue Data Contributor, the custom job-start role. Secrets are
+   Container Apps secrets (D14).
 3. `provision-storage-policy.sh` — CORS, soft delete, lifecycle (D11, §6.2.1), one
    script owning all three per account.
 4. `deploy-{api,matcher,indexer,outfit-tagger,web}.sh` — `minReplicas=0`;
    web on SWA Free with `VITE_API_BASE` + `VITE_FIREBASE_CONFIG` (D3/D6, §1.7.5);
    `X-Robots-Tag: noindex` restored.
-5. `provision-jobs.sh` — all **9** GCP schedules as ACA scheduled Jobs, plus the
-   upload-copy queue Job (D12): drive-sync (daily), index-scan (10 min),
-   email-daily, deleted-purge, duplicates-drain (2 min), folder-rebuild (2 min),
+5. `provision-jobs.sh` — **queue-triggered** Jobs for upload copy, duplicates-drain,
+   folder-rebuild and index (D12/D14, no idle ticks); **scheduled** Jobs for
+   drive-sync (daily), the Drive walk (hourly), email-daily, deleted-purge,
    upload-sweep (hourly), reference-retention (daily), calibration (monthly).
-   **Created suspended.**
-6. `provision-alerts.sh` (G6), `provision-budget.sh` ($80/mo, 50/80/100 %,
-   anomaly alert, Log Analytics 5 GB/day cap), `provision-acr-purge.sh`.
+   **Created suspended.** Measure one tick's vCPU-s and confirm the D14 estimate.
+6. `provision-budget.sh` ($10/mo, 50/80/100 %, Log Analytics daily cap that
+   keeps it under 5 GB/month). No ACR and no alert rules (D14).
 7. `assert-footprint.sh` (Rule 4).
 8. `.github/workflows/deploy-azure-*.yml` with Entra federated credentials.
 
 *Gate:* run 1→7 on an empty scratch resource group twice; the second run changes
 nothing; `assert-footprint.sh` passes; delete the scratch group.
 
-**Step 4 — Prove Google access from Azure (S).** Seed Key Vault; run
+**Step 4 — Prove Google access from Azure (S).** Set the Container Apps secrets; run
 `verify-g1-dwd.sh` (Drive, Sheets, Gmail as the DWD subject) from a Container App.
 This is the one integration that cannot be faked. *Gate:* all three succeed.
 
