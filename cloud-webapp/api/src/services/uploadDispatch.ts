@@ -1,28 +1,31 @@
 /**
- * uploadDispatch.ts — enqueue a volunteer batch onto Cloud Tasks for background
- * processing (UPLOAD_ASYNC_QUEUE_DESIGN.md step 3).
+ * uploadDispatch.ts — enqueue a volunteer batch for background copying
+ * (UPLOAD_ASYNC_QUEUE_DESIGN.md step 3).
  *
- * We call the Cloud Tasks REST API with a `google-auth-library` cloud-platform
- * token rather than pulling in `@google-cloud/tasks`, to keep the api image lean
- * (same approach as recaptcha/sheets). The task is an HTTP-target task that
- * POSTs the batch back to our own `/api/internal/process-batch`, carrying the
- * `X-Sync-Token` shared secret the worker endpoint checks. (OIDC auth can be
- * added alongside as hardening; the endpoint already trusts the token.)
+ * The queue sits behind the TaskQueue seam (`lib/tasks/`, AZURE_MIGRATION_DEV_PLAN.md
+ * §6.3 G2):
+ *   - GCP: a Cloud Tasks HTTP task POSTs the batch back to our own
+ *     `/api/internal/process-batch` with the `X-Sync-Token` shared secret.
+ *   - Azure: a Storage Queue message, consumed by an event-driven Container Apps
+ *     job that runs the same handler (D12). A dispatch ledger restores the task
+ *     names Cloud Tasks gives for free.
+ * Either way the task is NAMED by batchId, so a duplicate /complete enqueues at
+ * most one copy.
  *
- * Dispatch is active only when the flag is on AND the queue + worker URL + token
- * are configured; otherwise `/complete` falls back to the inline copy.
+ * Dispatch is active only when the flag is on AND the provider's queue is fully
+ * configured; otherwise `/complete` falls back to the inline copy.
  */
 
 import { env } from '../lib/config.js';
-import { getAccessToken } from '../lib/googleCredentials.js';
 import { logger } from '../lib/logger.js';
+import { getUploadTaskQueue } from '../lib/tasks/index.js';
 
 /** True only when background dispatch is fully configured. */
 export function isUploadDispatchConfigured(): boolean {
+  if (env.UPLOAD_DISPATCH_TO_WORKER !== 'true' || env.UPLOAD_TASKS_QUEUE.length === 0) return false;
+  if (env.CLOUD_PROVIDER === 'azure') return Boolean(env.AZURE_QUEUE_ACCOUNT_URL);
   return (
-    env.UPLOAD_DISPATCH_TO_WORKER === 'true' &&
     Boolean(env.GCP_PROJECT_ID) &&
-    env.UPLOAD_TASKS_QUEUE.length > 0 &&
     env.UPLOAD_WORKER_URL.length > 0 &&
     env.SYNC_TRIGGER_TOKEN.length > 0
   );
@@ -38,55 +41,25 @@ export interface ProcessBatchTaskPayload {
 }
 
 /**
- * Create a Cloud Tasks task that will POST the batch to the worker endpoint.
- * Throws on failure so the caller can fall back to an inline copy. A 409
- * (task name already exists) is treated as success — the batch is already
- * queued, and the copy is idempotent anyway.
+ * Enqueue the batch for the worker. Throws on failure so the caller can fall
+ * back to an inline copy. An already-enqueued batchId is success — the batch is
+ * already queued, and the copy is idempotent anyway.
+ *
+ * `scheduleTime` holds the task until then. Bulk callers use it to spread work
+ * out: concurrent copies each buffer a whole photo, so dispatching many batches
+ * at once OOM-kills the worker (observed on 2026-07-28). A volunteer upload
+ * omits it and dispatches immediately.
  */
 export async function enqueueProcessBatchTask(
   payload: ProcessBatchTaskPayload,
   opts: { scheduleTime?: string } = {},
 ): Promise<void> {
-  const parent = `projects/${env.GCP_PROJECT_ID}/locations/${env.UPLOAD_TASKS_LOCATION}/queues/${env.UPLOAD_TASKS_QUEUE}`;
-  const url = `https://cloudtasks.googleapis.com/v2/${parent}/tasks`;
-
-  const accessToken = await getAccessToken();
-
-  const workerUrl = `${env.UPLOAD_WORKER_URL.replace(/\/$/, '')}/api/internal/process-batch`;
-  const body = {
-    task: {
-      // Name = batchId so a duplicate /complete enqueues at most one task.
-      name: `${parent}/tasks/${payload.batchId}`,
-      // Cloud Tasks' maximum (30 min): a batch with a ~10 GiB video needs well
-      // over the old 600s. Must stay ≤ the api service's Cloud Run --timeout
-      // (deploy-api.sh) or Cloud Run cuts the request before the deadline.
-      dispatchDeadline: '1800s',
-      // Optional: hold the task until this time. Bulk callers use it to spread
-      // work out — Cloud Run packs concurrent requests onto ONE instance, and
-      // each in-flight copy buffers a whole photo, so dispatching many batches
-      // at once OOM-kills the container (observed on 2026-07-28). A volunteer
-      // upload omits it and dispatches immediately.
-      ...(opts.scheduleTime ? { scheduleTime: opts.scheduleTime } : {}),
-      httpRequest: {
-        httpMethod: 'POST',
-        url: workerUrl,
-        headers: { 'Content-Type': 'application/json', 'X-Sync-Token': env.SYNC_TRIGGER_TOKEN },
-        body: Buffer.from(JSON.stringify(payload)).toString('base64'),
-      },
-    },
-  };
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+  const outcome = await getUploadTaskQueue().enqueue({
+    name: payload.batchId,
+    payload,
+    ...(opts.scheduleTime ? { scheduleTime: opts.scheduleTime } : {}),
   });
-
-  if (res.status === 409) {
+  if (outcome === 'duplicate') {
     logger.info({ batchId: payload.batchId }, 'process-batch task already queued (dedup)');
-    return;
-  }
-  if (!res.ok) {
-    throw new Error(`Cloud Tasks create ${res.status}: ${await res.text()}`);
   }
 }

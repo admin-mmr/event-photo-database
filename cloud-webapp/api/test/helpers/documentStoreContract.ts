@@ -48,6 +48,10 @@ export function runDocumentStoreContract(label: string, makeHarness: () => Store
       const ref = h.store.collection('upload_dedup').doc('md5abc');
       await ref.create({ owner: 'batch1' });
       await expect(ref.create({ owner: 'batch2' })).rejects.toThrow(/ALREADY_EXISTS/);
+      // ...and carries gRPC ALREADY_EXISTS (6), as Firestore does. The md5 claim
+      // and the task dispatch ledger check the code; a Cosmos conflict without
+      // it read as an outage, so the claim failed OPEN on every duplicate.
+      await expect(ref.create({ owner: 'batch3' })).rejects.toMatchObject({ code: 6 });
       expect(h.peek('upload_dedup', 'md5abc')).toEqual({ owner: 'batch1' });
     });
 
