@@ -1165,7 +1165,7 @@ Egress on the NYC day is the biggest storage line, and the existing rule (the
 lightbox never downloads an original to *display* it) is what keeps it this small.
 
 **D12 — On Azure, anything that can run longer than ~4 minutes is a Job, not an
-HTTP request.** GCP stretched the api request timeout to 1800 s for the upload
+HTTP request** (approved by the owner 2026-12-06). GCP stretched the api request timeout to 1800 s for the upload
 worker, folder rebuild and recovery chunks. ACA ingress caps HTTP requests well
 below that (**240 s, fixed — confirmed 2026-12-04**, §6.5 step 0). The fix keeps the logic
 identical: each long handler's body moves into a function
@@ -1245,11 +1245,13 @@ by the hour while idle. Concretely:
 Each step has a gate; don't start the next until it passes. GCP stays primary and
 the sole Sheet writer until step 9.
 
-**Step 0 — Decide (1 day, owner).** *(D14 settled 2026-12-04: free tier only. D11 approved 2026-12-05: two storage accounts, sized to NYC 2026 × 2.)* Confirm D12
-(jobs for long work), the indexer sizing option for big events (G11), and Cosmos
-free tier over MySQL (AZ0 already says Cosmos). Verify the three Azure facts this
-plan rests on against current docs: the ACA HTTP request timeout, the
-Consumption-plan vCPU/memory ceiling, and dedicated-profile billing at 0 nodes.
+**Step 0 — Decide (1 day, owner). DONE 2026-12-06.** D14 (free tier only,
+2026-12-04), D11 (two storage accounts sized to NYC 2026 × 2, 2026-12-05) and D12
+(long work runs as Jobs, 2026-12-06) are approved by the owner. G11 is settled by
+D14 + the D11 benchmark (Consumption 4/8, no Dedicated profile), and the database
+is Cosmos free tier (D5). The three Azure facts were verified against current docs
+(findings below): the ACA HTTP request timeout, the Consumption-plan vCPU/memory
+ceiling, and dedicated-profile billing at 0 nodes.
 *Gate:* answers written into this file.
 
 **Step 0 findings — Microsoft Learn, read 2026-12-04.** Two of the three facts are
