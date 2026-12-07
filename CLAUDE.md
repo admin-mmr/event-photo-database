@@ -1133,8 +1133,6 @@
   driven through the real `PersonDetector` actually finds the people in
   Ultralytics' bundled samples. A `yolo export` one-liner in a comment is what
   this repo had before, and it was never run.
-- Note `azure-webapp/matcher/models/registry.py` is at `@m0` with **no** yolov8n
-  token — that copy was always honest; the bad tag is cloud-webapp-only.
 
 ## outfit-tagger — "find this outfit" is a SEPARATE service
 

@@ -71,7 +71,7 @@ import {
 
 /**
  * Container → partition-key path. Extends the five in
- * `azure-webapp/infra/cosmos-access-notes.md` to every collection the api
+ * `cloud-webapp/infra/azure/cosmos-access-notes.md` to every collection the api
  * touches, choosing the field that queries actually filter on.
  *
  * Anything absent defaults to `/id`. Because point reads fall back to a
