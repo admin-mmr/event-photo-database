@@ -45,6 +45,7 @@ async function load(overrides: Record<string, string | undefined>) {
     'GCP_PROJECT_ID',
     'COSMOS_ENDPOINT',
     'AZURE_STORAGE_ACCOUNT_URL',
+    'AZURE_SUBSCRIPTION_ID',
   ])
     delete process.env[k];
   process.env.NODE_ENV = 'test';
@@ -53,6 +54,9 @@ async function load(overrides: Record<string, string | undefined>) {
   // requirements by default; an override can still clear either one.
   if (overrides.CLOUD_PROVIDER === 'azure' && !('COSMOS_ENDPOINT' in overrides)) {
     process.env.COSMOS_ENDPOINT = 'https://acct.documents.azure.com:443/';
+  }
+  if (overrides.CLOUD_PROVIDER === 'azure' && !('AZURE_SUBSCRIPTION_ID' in overrides)) {
+    process.env.AZURE_SUBSCRIPTION_ID = '00000000-0000-0000-0000-000000000000';
   }
   if (overrides.CLOUD_PROVIDER === 'azure' && !('AZURE_STORAGE_ACCOUNT_URL' in overrides)) {
     process.env.AZURE_STORAGE_ACCOUNT_URL = 'https://acct.blob.core.windows.net';
@@ -252,6 +256,7 @@ describe('azure provider', () => {
     vi.resetModules();
     process.env.NODE_ENV = 'test';
     process.env.CLOUD_PROVIDER = 'azure';
+    process.env.AZURE_SUBSCRIPTION_ID = '00000000-0000-0000-0000-000000000000';
     delete process.env.GCP_PROJECT_ID;
     delete process.env.GOOGLE_SA_KEY_JSON;
     await expect(import('../src/lib/config.js')).rejects.toThrow(/GCP_PROJECT_ID|GOOGLE_SA_KEY_JSON/);
@@ -263,6 +268,7 @@ describe('azure provider', () => {
     vi.resetModules();
     process.env.NODE_ENV = 'test';
     process.env.CLOUD_PROVIDER = 'azure';
+    process.env.AZURE_SUBSCRIPTION_ID = '00000000-0000-0000-0000-000000000000';
     process.env.GCP_PROJECT_ID = 'proj-x';
     process.env.GOOGLE_SA_KEY_JSON = JSON.stringify(FAKE_KEY);
     delete process.env.COSMOS_ENDPOINT;
@@ -275,6 +281,7 @@ describe('azure provider', () => {
     vi.resetModules();
     process.env.NODE_ENV = 'test';
     process.env.CLOUD_PROVIDER = 'azure';
+    process.env.AZURE_SUBSCRIPTION_ID = '00000000-0000-0000-0000-000000000000';
     process.env.GCP_PROJECT_ID = 'proj-x';
     process.env.GOOGLE_SA_KEY_JSON = JSON.stringify(FAKE_KEY);
     process.env.COSMOS_ENDPOINT = 'https://acct.documents.azure.com:443/';
@@ -283,10 +290,25 @@ describe('azure provider', () => {
     await expect(import('../src/lib/config.js')).rejects.toThrow(/AZURE_STORAGE_ACCOUNT_URL/);
   });
 
+  it('config rejects azure without a subscription id (JobRunner, §6.3 G1)', async () => {
+    // The api starts the indexer through ARM; without a subscription the first
+    // "Index now" would fail, long after deploy.
+    vi.resetModules();
+    process.env.NODE_ENV = 'test';
+    process.env.CLOUD_PROVIDER = 'azure';
+    process.env.GCP_PROJECT_ID = 'proj-x';
+    process.env.GOOGLE_SA_KEY_JSON = JSON.stringify(FAKE_KEY);
+    process.env.COSMOS_ENDPOINT = 'https://acct.documents.azure.com:443/';
+    process.env.AZURE_STORAGE_ACCOUNT_URL = 'https://acct.blob.core.windows.net';
+    delete process.env.AZURE_SUBSCRIPTION_ID;
+    await expect(import('../src/lib/config.js')).rejects.toThrow(/AZURE_SUBSCRIPTION_ID/);
+  });
+
   it('accepts a connection string instead of an account url (Azurite)', async () => {
     vi.resetModules();
     process.env.NODE_ENV = 'test';
     process.env.CLOUD_PROVIDER = 'azure';
+    process.env.AZURE_SUBSCRIPTION_ID = '00000000-0000-0000-0000-000000000000';
     process.env.GCP_PROJECT_ID = 'proj-x';
     process.env.GOOGLE_SA_KEY_JSON = JSON.stringify(FAKE_KEY);
     process.env.COSMOS_ENDPOINT = 'https://acct.documents.azure.com:443/';

@@ -73,6 +73,10 @@ const EnvSchema = z.object({
   // Region + job name for the photo-indexer Cloud Run Job.
   GCP_REGION: z.string().default('us-central1'),
   INDEXER_JOB_NAME: z.string().default('photo-indexer'),
+  // Azure Container Apps jobs (JobRunner, lib/jobs/containerAppsJobs.ts). The
+  // subscription is required when CLOUD_PROVIDER=azure; ignored on GCP.
+  AZURE_SUBSCRIPTION_ID: z.string().optional(),
+  AZURE_RESOURCE_GROUP: z.string().default('mmr-resources'),
 
   // Admin allowlist for the "Index event" trigger (comma-separated emails).
   ADMIN_EMAILS: z.string().default('admin@mmrunners.org'),
@@ -368,6 +372,13 @@ const EnvSchema = z.object({
         code: z.ZodIssueCode.custom,
         path: ['COSMOS_ENDPOINT'],
         message: 'COSMOS_ENDPOINT is required when CLOUD_PROVIDER=azure (there is no Firestore off GCP)',
+      });
+    }
+    if (!cfg.AZURE_SUBSCRIPTION_ID) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['AZURE_SUBSCRIPTION_ID'],
+        message: 'AZURE_SUBSCRIPTION_ID is required when CLOUD_PROVIDER=azure (the api starts Container Apps jobs through ARM)',
       });
     }
     if (!cfg.AZURE_STORAGE_ACCOUNT_URL && !cfg.AZURE_STORAGE_CONNECTION_STRING) {
