@@ -10,7 +10,7 @@ outfit-tagger, calibration job, storage-class/soft-delete/AR settings). **Read
 §6 first**: how the two clouds are kept running *exactly* the same logic (§6.2),
 the new parity gaps that audit found (§6.3), and the step-by-step migration
 runbook (§6.5). Where §6 and §1–§5 disagree, §6 wins.
-**Companion docs:** `azure-webapp/AZURE.md` (service mapping), `azure-webapp/AZURE_MIGRATION_PROGRESS.md` (pilot checklist), `Azure_vs_GCP_Cost_Model.xlsx` (cost rationale), `CUTOVER_RUNBOOK.md` (GAS cutover, in flight).
+**Companion docs:** `azure-webapp/AZURE.md` (service mapping) and `azure-webapp/AZURE_MIGRATION_PROGRESS.md` (pilot checklist) were deleted with the fork in step 1 (2026-12-06; read them with `git show 030dae8:azure-webapp/AZURE.md`), `Azure_vs_GCP_Cost_Model.xlsx` (cost rationale), `CUTOVER_RUNBOOK.md` (GAS cutover, in flight).
 **Why Azure:** the org's Microsoft nonprofit grant ($2,000/yr, recurring) covers the projected workload ~80× over; existing Azure spend is ~$65/mo with a <$100/mo total ceiling. The GCP stack currently rides temporary credits. Azure egress is also cheaper (first 100 GB/mo free).
 
 ---
@@ -245,11 +245,10 @@ untested.
 
 ### 1.7.6 Cosmos index policy — regenerated, and now generated (2026-07-28)
 
-`azure-webapp/infra/cosmos-indexes.json` is derived from
+`cloud-webapp/infra/azure/cosmos-indexes.json` is derived from
 `cloud-webapp/infra/firestore.indexes.json` by
-`azure-webapp/infra/scripts/generate-cosmos-indexes.mjs`, and CI fails on drift
-(`--check`, wired into `ci.yml`; the workflow's path filter now includes
-`azure-webapp/infra/**`). Hand-maintaining it is what produced the 3-vs-12 gap.
+`cloud-webapp/infra/azure/scripts/generate-cosmos-indexes.mjs`, and CI fails on drift
+(`--check`, wired into `ci.yml`). (Moved from `azure-webapp/infra/` in step 1, 2026-12-06.) Hand-maintaining it is what produced the 3-vs-12 gap.
 
 It went from **3 composite indexes on one container → 12 across seven**
 (`photos`, `users`, `clubs`, `uploadLinks`, `auditLog`, `folderRebuildBatches`,
@@ -961,7 +960,7 @@ parallelizable and deployable to GCP incrementally (no long-lived branch).
 |---|---|
 | Seams (AZ1/AZ2) | ✅ db (`lib/db/`, Cosmos impl), storage (`lib/storage/`, Blob impl), Google credentials (`lib/googleCredentials.ts`, and `indexer/drive.py` key path), `CLOUD_PROVIDER` switch. The api's `.eslintrc.cjs` enforces the seam with `no-restricted-imports`. Every service added since September (upload sweep, checkpoints, outfit-tagger store) went through the seams — **no new direct SDK import outside `lib/`**. |
 | AZ1 stragglers | ⬜ still the same three: `indexerJob.ts` (POSTs `run.googleapis.com/v2`), `uploadDispatch.ts` (POSTs `cloudtasks.googleapis.com/v2`), logger `severity` mapping. |
-| D10 layout | ⬜ **not executed**: `azure-webapp/` (the stale fork) still exists and `cloud-webapp/infra/azure/` does not. Do both before AZ3 so nobody edits the dead copy. |
+| D10 layout | ✅ **done 2026-12-06 (step 1)**: `azure-webapp/` deleted; its live files (Cosmos index policy + generator, access notes) moved to `cloud-webapp/infra/azure/`. |
 | AZ3 infra | ⬜ not started. The GCP side now has **9** scheduler jobs, 4 alert policies and 5 storage/registry settings scripts with no Azure counterpart (§6.4). |
 | Real subscription | ⬜ nothing has run against Azure yet. Still the main gap. |
 
@@ -1299,7 +1298,11 @@ starts.
    **rejected**. The management fee alone (~$73/month) is more than this whole
    footprint should cost.
 
-**Step 1 — Clean the tree (S, ships on GCP).** Delete `azure-webapp/` (git history
+**Step 1 — Clean the tree (S, ships on GCP). DONE 2026-12-06.** The four files still
+in use (`cosmos-indexes.json`, its generator that CI runs, and the two access notes
+code comments cite) moved to `cloud-webapp/infra/azure/`; the stale shell scripts
+were not carried over, because step 3 rewrites them for D11/D14 (old copies:
+`git show 030dae8:azure-webapp/infra/scripts/<name>`). Delete `azure-webapp/` (git history
 keeps it); create `cloud-webapp/infra/azure/{scripts,policies}` with the D10
 layout. Update ROADMAP/doc map links. *Gate:* `grep -r azure-webapp` finds only
 history notes.

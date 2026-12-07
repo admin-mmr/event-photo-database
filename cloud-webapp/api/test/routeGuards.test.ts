@@ -26,7 +26,7 @@
  * `requireRole`/`requireClubScope` return named functions) and, where two guards
  * share a name, by function *identity*.
  *
- * See `azure-webapp/infra/cosmos-access-notes.md` and `blob-access-notes.md` for
+ * See `cloud-webapp/infra/azure/cosmos-access-notes.md` and `blob-access-notes.md` for
  * the same model stated for the Azure side.
  */
 

@@ -31,7 +31,7 @@ behaviour.
 | **Photo plane** (volunteer upload → Drive → indexer → gallery) | **Live.** Async Cloud Tasks upload queue, managed folders (`MANAGED_FOLDERS_ENABLED=true` in prod), capture-time sort, duplicate-file removal queue, event deletion, upload recovery. |
 | **Find-Me** (face + outfit search) | **Live**, and the active workstream is *quality*, not features. T-norm on by default at **z ≥ 4.5** (raised from 4.0 in #75); anchor promotion, per-face quality metadata, the pick-time selfie check, near-miss logging, "see more" and the 90/30-day selfie retention sweep have all shipped. |
 | **Video → running stills** | **Research + Phase 0 harness only.** The go/no-go gate is undecided because the frames were never judged. |
-| **Azure** | **D1 is largely built, not dormant** — the cloud-neutral adapters landed in `cloud-webapp/` on 2026-07-28/29 (`lib/db/` with a Cosmos impl, `lib/storage/` with a Blob impl, `lib/googleCredentials.ts`, `CLOUD_PROVIDER` switch; the indexer and matcher already read/write Blob roots). What is left is **AZ3 (infra scripts) and AZ4 (pilot deploy)**, plus the AZ1 stragglers. The `azure-webapp/` fork holds a rotted copy of the app source and is not the path. |
+| **Azure** | **D1 is largely built, not dormant** — the cloud-neutral adapters landed in `cloud-webapp/` on 2026-07-28/29 (`lib/db/` with a Cosmos impl, `lib/storage/` with a Blob impl, `lib/googleCredentials.ts`, `CLOUD_PROVIDER` switch; the indexer and matcher already read/write Blob roots). What is left is **AZ3 (infra scripts) and AZ4 (pilot deploy)**, plus the AZ1 stragglers. The stale `azure-webapp/` fork was deleted 2026-12-06; Azure infra lives in `cloud-webapp/infra/azure/`. |
 | **gas-app** | Deprecated, frozen, still in the tree. Phase E retirement steps are not done. |
 
 ---
@@ -189,7 +189,7 @@ env switch with Zod refinements, `@azure/{cosmos,identity,storage-blob}` in
 
 Still nothing has been run against a real subscription, which is the real gap.
 The frontier is **AZ3** (the infra scripts — see §5.1 first) then **AZ4** (pilot
-deploy). The `azure-webapp/` fork is now far past the ~90-commit drift measured
+deploy). The `azure-webapp/` fork (**deleted 2026-12-06**, migration plan §6.5 step 1) was far past the ~90-commit drift measured
 at the 2026-07-28 re-audit — `api/src` carries 38 files against cloud-webapp's
 101, `web/src` 39 against 82, `matcher` 19 against 41 — so its app source is a
 liability, not an asset. Remaining AZ1 stragglers: ~~indexer `drive.py`
@@ -314,7 +314,7 @@ first large event dies.**
 
 GCP runs the indexer at **8 vCPU / 12 GiB with `INDEX_CONCURRENCY=8`**
 (`cloud-webapp/infra/scripts/deploy-indexer.sh`).
-`azure-webapp/infra/scripts/deploy-indexer.sh` asks for **4 vCPU / 8 GiB** — the
+`azure-webapp/infra/scripts/deploy-indexer.sh` (deleted 2026-12-06; sizing is now §6.5 G11 of the migration plan) asked for **4 vCPU / 8 GiB** — the
 Container Apps *Consumption* ceiling — while still passing
 `INDEX_CONCURRENCY=8`, with `--replica-timeout 7200` (2 h) and
 `--replica-retry-limit 1`. That is half the CPU at a memory level we already know
@@ -353,7 +353,7 @@ guesses):
 
 - **There is no "project" in Azure.** Tenant → *subscription* (where the
   nonprofit grant lands) → *resource group* → resources.
-  `azure-webapp/infra/scripts/bootstrap-azure.sh` creates resource group
+  `azure-webapp/infra/scripts/bootstrap-azure.sh` (deleted 2026-12-06; rewritten in plan §6.5 step 3) created resource group
   `mmr-photos-rg` in `eastus` inside whatever subscription `az account` points
   at. Nothing to create in the portal. The live footprint (2026-08-06) is one
   subscription with `mmr-resources` holding the Static Web App, an App Service,
