@@ -104,6 +104,9 @@ export const PARTITION_KEYS: Readonly<Record<string, string>> = {
   admin_audit: '/id',
   folderRebuildBatches: '/id',
   duplicateRemovalBatches: '/id',
+  // Task dispatch ledger (lib/tasks/storageQueue.ts): one point read/create per
+  // task by name. Needs a container TTL on `expireAt` (step 3).
+  task_dispatch: '/id',
 };
 
 const DEFAULT_PARTITION_KEY = '/id';
@@ -158,6 +161,13 @@ export interface CosmosOps {
 
 export class ConflictError extends Error {
   readonly conflict = true;
+  /**
+   * gRPC ALREADY_EXISTS, the code Firestore puts on a create() conflict. Callers
+   * that detect "already exists" (the upload md5 claim, the task dispatch ledger)
+   * check this code first; without it a Cosmos conflict read as an unexpected
+   * error and the md5 claim failed OPEN on every duplicate.
+   */
+  readonly code = 6;
 }
 export class PreconditionFailedError extends Error {
   readonly preconditionFailed = true;

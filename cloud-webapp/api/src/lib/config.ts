@@ -169,6 +169,10 @@ const EnvSchema = z.object({
   UPLOAD_TASKS_QUEUE: z.string().default(''),
   UPLOAD_TASKS_LOCATION: z.string().default('us-central1'),
   UPLOAD_WORKER_URL: z.string().default(''),
+  // Azure: the Storage Queue account the upload copy is enqueued on (the queue
+  // name is UPLOAD_TASKS_QUEUE), e.g. https://mmrphotosstaging.queue.core.windows.net.
+  // Ignored on GCP. See lib/tasks/storageQueue.ts.
+  AZURE_QUEUE_ACCOUNT_URL: z.string().optional(),
 
   // ── Find Me search (dev plan M2) ──────────────────────────────────────
   // Base URL of the private matcher Cloud Run service. Empty until the

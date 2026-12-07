@@ -57,7 +57,7 @@ describe('Cosmos adapter — partition keys', () => {
       'admin_audit', 'auditLog', 'clubs', 'consents', 'emailPrefs', 'events',
       'match_feedback', 'match_runs', 'photos', 'rate_limits', 'specialFolders',
       'uploadLinks', 'users', 'upload_batches', 'upload_dedup', 'find_me_uploads',
-      'folderRebuildBatches', 'duplicateRemovalBatches',
+      'folderRebuildBatches', 'duplicateRemovalBatches', 'task_dispatch',
     ];
     const missing = used.filter((c) => !(c in PARTITION_KEYS));
     expect(missing).toEqual([]);
