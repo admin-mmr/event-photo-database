@@ -29,9 +29,8 @@
  * it fits D14 (no Service Bus Standard for duplicate detection). Docs carry
  * `expireAt` for a store TTL (Cosmos container TTL, step 3).
  *
- * The consumer (an event-driven Container Apps job, D12) reads the message,
- * runs the same handler the GCP route runs, and deletes the message; that half
- * lives with the job entrypoints, not here.
+ * The consumer (an event-driven Container Apps job, D12) uses receive(),
+ * readPayload() and remove() below; the job itself is jobs/uploadCopyConsumer.ts.
  *
  * REST, not `@azure/storage-queue`: one Put Message call does not justify a
  * dependency, and the managed identity's bearer token works directly.
@@ -70,7 +69,7 @@ export interface QueueEnvelope {
 export interface LedgerDoc<P> {
   queue: string;
   name: string;
-  status: 'pending' | 'sent';
+  status: 'pending' | 'sent' | 'poison';
   payload: P;
   createdAt: Date;
   expireAt: Date;
@@ -121,6 +120,47 @@ export function delaySeconds(scheduleTime: string | undefined, nowMs: number): n
   const at = Date.parse(scheduleTime);
   if (Number.isNaN(at)) throw new Error(`invalid scheduleTime: ${scheduleTime}`);
   return Math.min(MAX_DELAY_SEC, Math.max(0, Math.ceil((at - nowMs) / 1000)));
+}
+
+export interface ReceivedMessage {
+  messageId: string;
+  popReceipt: string;
+  dequeueCount: number;
+  envelope: QueueEnvelope | null;
+  /** Set when the text is not a valid envelope (it is then poison by definition). */
+  parseError?: string;
+}
+
+function xmlField(block: string, tag: string): string {
+  const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(block);
+  return m?.[1] ?? '';
+}
+
+function xmlUnescape(s: string): string {
+  return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
+/** Parse a Get Messages response body. Exported for tests. */
+export function parseMessages(xml: string): ReceivedMessage[] {
+  const out: ReceivedMessage[] = [];
+  for (const m of xml.matchAll(/<QueueMessage>([\s\S]*?)<\/QueueMessage>/g)) {
+    const block = m[1] ?? '';
+    const msg: ReceivedMessage = {
+      messageId: xmlField(block, 'MessageId'),
+      popReceipt: xmlUnescape(xmlField(block, 'PopReceipt')),
+      dequeueCount: Number(xmlField(block, 'DequeueCount')) || 0,
+      envelope: null,
+    };
+    try {
+      const env = JSON.parse(Buffer.from(xmlUnescape(xmlField(block, 'MessageText')), 'base64').toString('utf8')) as QueueEnvelope;
+      if (env?.v !== 1 || typeof env.ledgerId !== 'string' || typeof env.name !== 'string') throw new Error('not a v1 envelope');
+      msg.envelope = env;
+    } catch (err) {
+      msg.parseError = err instanceof Error ? err.message : String(err);
+    }
+    out.push(msg);
+  }
+  return out;
 }
 
 function xmlEscape(s: string): string {
@@ -223,18 +263,56 @@ export class StorageQueue implements TaskQueue {
     return ((snap.data() ?? {}) as LedgerDoc<P>).payload ?? null;
   }
 
-  private async put(text: string, delaySec: number): Promise<void> {
-    const base = this.opts.accountUrl.replace(/\/$/, '');
+  // ── consumer side (the Azure job, D12) ────────────────────────────────────
+
+  /**
+   * Take up to `max` messages, hiding each for `visibilitySec`. A message that is
+   * not removed within that window reappears with `dequeueCount + 1`, which is
+   * Storage Queue's retry (Cloud Tasks retries a task past its dispatch
+   * deadline the same way).
+   */
+  async receive(max: number, visibilitySec: number): Promise<ReceivedMessage[]> {
     const url =
-      `${base}/${encodeURIComponent(this.opts.queue)}/messages` +
-      `?visibilitytimeout=${delaySec}&messagettl=${MESSAGE_TTL_SEC}`;
+      `${this.queueUrl()}/messages?numofmessages=${Math.max(1, Math.min(32, max))}` +
+      `&visibilitytimeout=${visibilitySec}`;
+    const res = await this.fetchImpl(url, { method: 'GET', headers: await this.headers() });
+    if (!res.ok) throw new Error(`Storage Queue get ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    return parseMessages(await res.text());
+  }
+
+  /** Delete a received message. A 404 (already gone) is success. */
+  async remove(msg: ReceivedMessage): Promise<void> {
+    const url =
+      `${this.queueUrl()}/messages/${encodeURIComponent(msg.messageId)}` +
+      `?popreceipt=${encodeURIComponent(msg.popReceipt)}`;
+    const res = await this.fetchImpl(url, { method: 'DELETE', headers: await this.headers() });
+    if (!res.ok && res.status !== 404) {
+      throw new Error(`Storage Queue delete ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    }
+  }
+
+  /** Mark a task's ledger doc after the consumer gave up on it. */
+  async markPoison(envelope: QueueEnvelope, reason: string): Promise<void> {
+    await this.opts
+      .db()
+      .collection(TASK_DISPATCH_COLLECTION)
+      .doc(envelope.ledgerId)
+      .set({ status: 'poison', poisonedAt: new Date(this.now()), poisonReason: reason.slice(0, 500) }, { merge: true });
+  }
+
+  private queueUrl(): string {
+    return `${this.opts.accountUrl.replace(/\/$/, '')}/${encodeURIComponent(this.opts.queue)}`;
+  }
+
+  private async headers(): Promise<Record<string, string>> {
+    return { Authorization: `Bearer ${await this.getToken()}`, 'x-ms-version': QUEUE_API_VERSION };
+  }
+
+  private async put(text: string, delaySec: number): Promise<void> {
+    const url = `${this.queueUrl()}/messages?visibilitytimeout=${delaySec}&messagettl=${MESSAGE_TTL_SEC}`;
     const res = await this.fetchImpl(url, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${await this.getToken()}`,
-        'x-ms-version': QUEUE_API_VERSION,
-        'Content-Type': 'application/xml',
-      },
+      headers: { ...(await this.headers()), 'Content-Type': 'application/xml' },
       body: `<QueueMessage><MessageText>${xmlEscape(text)}</MessageText></QueueMessage>`,
     });
     if (!res.ok) throw new Error(`Storage Queue put ${res.status}: ${(await res.text()).slice(0, 300)}`);

@@ -32,13 +32,13 @@ import { volunteerUploadRateLimit } from '../middleware/rateLimit.js';
 import { validCronToken } from '../middleware/cronAuth.js';
 import {
   validateUploadLink,
-  loadUploadLinkById,
   createResumableSession,
   enqueueStagedBatch,
   prepareSessionFolder,
   UploadLinkError,
 } from '../services/volunteerUploadService.js';
 import { getUploadBatchStatus, seedChunkBatch } from '../services/uploadBatchService.js';
+import { processStagedBatch } from '../services/processBatchService.js';
 import { chunkBatchId, chunkObjectNames } from '../lib/uploadChunks.js';
 import { isUploadDispatchConfigured, enqueueProcessBatchTask } from '../services/uploadDispatch.js';
 
@@ -299,15 +299,9 @@ volunteerUploadRouter.post('/internal/process-batch', async (req, res, next) => 
       res.status(400).json({ ok: false, error: 'bad_request', message: parsed.error.message });
       return;
     }
-    const { token, linkId, batchId, objectNames } = parsed.data;
     // `linkId` is the admin recovery path (staged objects carry linkId, not the
     // token). Both are equally gated by the machine token checked above.
-    const link = token ? await validateUploadLink(token) : await loadUploadLinkById(String(linkId));
-    const result = await enqueueStagedBatch(link, batchId, objectNames);
-    logger.info(
-      { eventId: link.eventId, batchId, copied: result.copied, skipped: result.skippedDuplicates },
-      'worker processed staged batch',
-    );
+    const result = await processStagedBatch(parsed.data);
     res.json({ ok: true, ...result });
   } catch (err) {
     if (err instanceof UploadLinkError) {
