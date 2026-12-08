@@ -15,9 +15,11 @@ import {
   CosmosStore,
   PARTITION_KEYS,
   PreconditionFailedError,
+  TTL_FIELDS,
   decodeDocId,
   encodeDocId,
   partitionKeyPath,
+  ttlSecondsUntil,
   type CosmosOps,
 } from '../src/lib/db/cosmosDb.js';
 import { runDocumentStoreContract } from './helpers/documentStoreContract.js';
@@ -169,5 +171,63 @@ describe('Cosmos adapter — optimistic concurrency', () => {
     const row = ops.containers.get('events')?.get('e1');
     expect(row?.a).toBe(1);
     expect(row?.b).toBe(2);
+  });
+});
+
+// G7: Firestore expires rate_limits / task_dispatch by a TTL policy on
+// `expireAt`. Cosmos expires an item `ttl` seconds after its last write, so the
+// adapter writes `ttl` from `expireAt` on every write.
+describe('Cosmos TTL from expireAt (G7)', () => {
+  it('ttlSecondsUntil: whole seconds, at least 1, null for a non-time', () => {
+    const now = Date.parse('2026-12-08T00:00:00Z');
+    expect(ttlSecondsUntil(new Date(now + 90_500), now)).toBe(91);
+    expect(ttlSecondsUntil('2026-12-08T01:00:00Z', now)).toBe(3600);
+    expect(ttlSecondsUntil({ toMillis: () => now + 10_000 }, now)).toBe(10);
+    expect(ttlSecondsUntil(new Date(now - 5_000), now)).toBe(1);
+    expect(ttlSecondsUntil(undefined, now)).toBeNull();
+    expect(ttlSecondsUntil('not a date', now)).toBeNull();
+  });
+
+  it('writes ttl on set, create, update and transactions — and never shows it on read', async () => {
+    const ops = new FakeCosmos();
+    const db = new CosmosStore(ops);
+    const soon = new Date(Date.now() + 3_600_000);
+    const raw = (c: string, id: string) => ops.containers.get(c)?.get(id) as Record<string, unknown>;
+
+    await db.collection('rate_limits').doc('a').set({ count: 1, expireAt: soon });
+    expect(raw('rate_limits', 'a').ttl).toBeGreaterThan(3500);
+    expect((await db.collection('rate_limits').doc('a').get()).data()).not.toHaveProperty('ttl');
+
+    await db.collection('task_dispatch').doc('b').create({ status: 'pending', expireAt: soon });
+    expect(raw('task_dispatch', 'b').ttl).toBeGreaterThan(3500);
+
+    // An update that does not touch expireAt keeps a ttl computed from the stored value.
+    await db.collection('rate_limits').doc('a').update({ count: 2 });
+    expect(raw('rate_limits', 'a').ttl).toBeGreaterThan(3500);
+
+    const ref = db.collection('rate_limits').doc('c');
+    await db.runTransaction(async (tx) => {
+      await tx.get(ref);
+      tx.set(ref, { count: 1, expireAt: soon });
+    });
+    expect(raw('rate_limits', 'c').ttl).toBeGreaterThan(3500);
+  });
+
+  it('a doc without a usable expireAt gets no ttl (never expires), as on Firestore', async () => {
+    const ops = new FakeCosmos();
+    const db = new CosmosStore(ops);
+    await db.collection('rate_limits').doc('a').set({ count: 1 });
+    expect(ops.containers.get('rate_limits')?.get('a')).not.toHaveProperty('ttl');
+  });
+
+  it('only the listed collections — and NEVER find_me_uploads (a TTL would strand selfies)', async () => {
+    expect(Object.keys(TTL_FIELDS).sort()).toEqual(['rate_limits', 'task_dispatch']);
+    const ops = new FakeCosmos();
+    const db = new CosmosStore(ops);
+    const soon = new Date(Date.now() + 3_600_000);
+    await db.collection('find_me_uploads').doc('u').set({ uid: 'x', expireAt: soon, expiresAt: soon.toISOString() });
+    await db.collection('photos').doc('p').set({ eventId: 'e', expireAt: soon });
+    expect(ops.containers.get('find_me_uploads')?.get('u')).not.toHaveProperty('ttl');
+    expect(ops.containers.get('photos')?.get('p')).not.toHaveProperty('ttl');
   });
 });
