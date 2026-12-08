@@ -454,7 +454,7 @@
     first search after scale-to-zero waits for the whole store; on 2026-11-04
     12:27 that took the api to 81.6s and the user saw "search failed". Two
     halves, keep both: the matcher fetches each file's ranges in PARALLEL
-    (`GCS_DOWNLOAD_PARALLEL`, 8), and the api stops waiting at
+    (`DOWNLOAD_PARALLEL`, 8; GCS and Azure alike), and the api stops waiting at
     `MATCHER_SEARCH_TIMEOUT_MS` (50s) with **429** `matcher_warming_up` +
     `Retry-After` — NOT a 5xx: Cloud Run's own request log files every 5xx at
     ERROR whatever the app logs, so a 503 here paged on every cold start — keeping
@@ -467,7 +467,8 @@
     Each store load logs its size and download/parse seconds
     ("store for … loaded: …") — read those before tuning cold starts.
   - **Download the store in ranged pieces, pinned to one generation**
-    (`GCS_DOWNLOAD_CHUNK_BYTES`, `bucket.get_blob` in `store._read_gcs`). One
+    (`DOWNLOAD_CHUNK_BYTES`, `bucket.get_blob` in `store._read_gcs`; on Azure
+    every range carries `If-Match: <etag>`, `store._read_azure`). One
     ~440 MB response broke at exactly 256 MiB on every retry and each retry
     restarted from byte 0; pinning means a file the indexer replaces mid-download
     404s (retried next interval) instead of being stitched from two runs.

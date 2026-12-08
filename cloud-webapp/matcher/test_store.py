@@ -96,28 +96,6 @@ class FakeNotFound(Exception):
     status_code = 404
 
 
-class FakeProps:
-    def __init__(self, etag: str):
-        self.etag = etag
-
-
-class FakeBlobClient:
-    def __init__(self, blobs: dict[str, bytes], name: str):
-        self._blobs, self._name = blobs, name
-
-    def exists(self) -> bool:
-        return self._name in self._blobs
-
-    def download_blob(self):
-        return FakeDownload(self._blobs[self._name])
-
-    def get_blob_properties(self):
-        if self._name not in self._blobs:
-            raise FakeNotFound(self._name)
-        # Content-derived, so a rewrite with different bytes changes the ETag.
-        return FakeProps(f'"{hash(self._blobs[self._name]) & 0xFFFFFFFF:x}"')
-
-
 class FakeDownload:
     def __init__(self, data: bytes):
         self._data = data
@@ -126,14 +104,54 @@ class FakeDownload:
         return self._data
 
 
+class FakeModified(Exception):
+    """Stands in for azure.core's ResourceModifiedError (412, If-Match failed)."""
+
+    status_code = 412
+
+
+class FakeProps:
+    def __init__(self, etag: str, size: int):
+        self.etag = etag
+        self.size = size
+
+
+def _etag(data: bytes) -> str:
+    # Content-derived, so a rewrite with different bytes changes the ETag.
+    return f'"{hash(data) & 0xFFFFFFFF:x}"'
+
+
+class FakeBlobClient:
+    def __init__(self, blobs: dict[str, bytes], name: str, log: list | None = None):
+        self._blobs, self._name, self._log = blobs, name, log
+        self.blob_name = name
+
+    def download_blob(self, offset=None, length=None, etag=None, match_condition=None, max_concurrency=1):
+        data = self._blobs[self._name]
+        if self._log is not None:
+            self._log.append({"name": self._name, "offset": offset, "length": length, "etag": etag, "match": match_condition})
+        if match_condition == "IfNotModified" and etag != _etag(data):
+            raise FakeModified(self._name)
+        if offset is None:
+            return FakeDownload(data)
+        return FakeDownload(data[offset : offset + length])
+
+    def get_blob_properties(self):
+        if self._name not in self._blobs:
+            raise FakeNotFound(self._name)
+        data = self._blobs[self._name]
+        return FakeProps(_etag(data), len(data))
+
+
 class FakeContainer:
     def __init__(self, blobs: dict[str, bytes]):
         self.blobs = blobs
         self.requested: list[str] = []
+        self.downloads: list[dict] = []
 
     def get_blob_client(self, name):
         self.requested.append(name)
-        return FakeBlobClient(self.blobs, name)
+        return FakeBlobClient(self.blobs, name, self.downloads)
 
 
 @pytest.fixture()
@@ -143,6 +161,7 @@ def azure(monkeypatch):
     blobs: dict[str, bytes] = {}
     container = FakeContainer(blobs)
     monkeypatch.setattr(store_mod, "_azure_container", lambda account_url, name: container)
+    monkeypatch.setattr(store_mod, "_azure_if_not_modified", lambda: "IfNotModified")
     return EmbeddingStore("az://derivatives", spawn=_inline), blobs, container
 
 
@@ -180,6 +199,7 @@ def test_azure_applies_the_prefix(monkeypatch):
     blobs: dict[str, bytes] = {}
     container = FakeContainer(blobs)
     monkeypatch.setattr(store_mod, "_azure_container", lambda account_url, name: container)
+    monkeypatch.setattr(store_mod, "_azure_if_not_modified", lambda: "IfNotModified")
     _seed(blobs, f"staging/e1/{EMB_SUBDIR}")
     EmbeddingStore("az://derivatives/staging").load_event("e1")
     assert container.requested[0].startswith("staging/")
@@ -191,6 +211,105 @@ def test_a_missing_azure_event_says_not_indexed(azure):
     store, _blobs, _container = azure
     with pytest.raises(FileNotFoundError, match="not indexed"):
         store.load_event("nope")
+
+
+# G5: the Azure read path gets the 2026-11 GCS fixes — ranged pieces in
+# parallel, every piece pinned to the ETag read before the download.
+def test_a_large_azure_file_is_fetched_as_parallel_pinned_ranges(azure, monkeypatch):
+    monkeypatch.setattr(store_mod, "DOWNLOAD_CHUNK_BYTES", 64)
+    store, blobs, container = azure
+    base = f"e1/{EMB_SUBDIR}"
+    faces = _npy(5)
+    blobs[f"{base}/{MANIFEST}"] = json.dumps(_manifest(5)).encode("utf-8")
+    blobs[f"{base}/{FILES['face']}"] = faces
+    blobs[f"{base}/{FILES['person']}"] = _npy(5)
+
+    ev = store.load_event("e1")
+    assert len(ev.meta["face"]) == 5
+    face = [d for d in container.downloads if d["name"].endswith(FILES["face"])]
+    assert len(face) > 1  # really split
+    assert all(d["etag"] == _etag(faces) and d["match"] == "IfNotModified" for d in face)
+    ranges = sorted((d["offset"], d["length"]) for d in face)
+    assert ranges[0][0] == 0
+    for (o, n), (o2, _) in zip(ranges, ranges[1:]):
+        assert o2 == o + n  # contiguous, no gaps or overlaps
+    assert ranges[-1][0] + ranges[-1][1] == len(faces)
+
+
+def test_an_azure_file_replaced_mid_download_fails_instead_of_stitching(azure, monkeypatch):
+    # The indexer rewrites the store every ~10 min during a big event. A piece
+    # fetched after the swap must not be glued onto pieces of the old file.
+    monkeypatch.setattr(store_mod, "DOWNLOAD_CHUNK_BYTES", 64)
+    monkeypatch.setattr(store_mod, "DOWNLOAD_PARALLEL", 1)
+    store, blobs, container = azure
+    base = f"e1/{EMB_SUBDIR}"
+    face_key = f"{base}/{FILES['face']}"
+    blobs[f"{base}/{MANIFEST}"] = json.dumps(_manifest(5)).encode("utf-8")
+    blobs[face_key] = _npy(5)
+    blobs[f"{base}/{FILES['person']}"] = _npy(5)
+    real = FakeBlobClient.download_blob
+
+    def swap_after_first(self, **kw):
+        out = real(self, **kw)
+        if self._name == face_key and kw.get("offset") == 0:
+            blobs[face_key] = _npy(6)  # the indexer lands a new file
+        return out
+
+    monkeypatch.setattr(FakeBlobClient, "download_blob", swap_after_first)
+    # The read itself must refuse (412), not return a stitched file; load_event's
+    # existing retry / serve-cached handling takes it from there.
+    with pytest.raises(FakeModified):
+        store._read_azure("e1", parse_root(store.root)[1])
+
+
+def test_a_short_azure_range_fails_the_load(azure, monkeypatch):
+    monkeypatch.setattr(store_mod, "DOWNLOAD_CHUNK_BYTES", 64)
+    store, blobs, _container = azure
+    base = f"e1/{EMB_SUBDIR}"
+    blobs[f"{base}/{MANIFEST}"] = json.dumps(_manifest(5)).encode("utf-8")
+    blobs[f"{base}/{FILES['face']}"] = _npy(5)
+    blobs[f"{base}/{FILES['person']}"] = _npy(5)
+    real = FakeBlobClient.download_blob
+
+    def truncated(self, **kw):
+        d = real(self, **kw)
+        return FakeDownload(d.readall()[:-1]) if kw.get("offset") else d
+
+    monkeypatch.setattr(FakeBlobClient, "download_blob", truncated)
+    store._sleep = lambda s: None
+    with pytest.raises(IOError, match="returned"):
+        store.load_event("e1")
+
+
+def test_the_azure_container_client_is_built_once(monkeypatch):
+    # Building one per call refetches a managed-identity token on every version check.
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_URL", ACCT)
+    blobs: dict[str, bytes] = {}
+    container = FakeContainer(blobs)
+    built = []
+    monkeypatch.setattr(store_mod, "_azure_container", lambda account_url, name: built.append(name) or container)
+    monkeypatch.setattr(store_mod, "_azure_if_not_modified", lambda: "IfNotModified")
+    _seed(blobs, f"e1/{EMB_SUBDIR}")
+    clock = Clock()
+    store = EmbeddingStore("az://derivatives", check_sec=60, clock=clock, spawn=_inline)
+    store.load_event("e1")
+    clock.t += 61
+    store.load_event("e1")
+    assert built == ["derivatives"]
+
+
+def test_download_knobs_take_the_new_names_and_honour_the_old(monkeypatch):
+    import importlib
+
+    try:
+        monkeypatch.setenv("MATCHER_GCS_DOWNLOAD_PARALLEL", "3")
+        monkeypatch.delenv("MATCHER_DOWNLOAD_PARALLEL", raising=False)
+        assert importlib.reload(store_mod).DOWNLOAD_PARALLEL == 3
+        monkeypatch.setenv("MATCHER_DOWNLOAD_PARALLEL", "5")
+        assert importlib.reload(store_mod).DOWNLOAD_PARALLEL == 5
+    finally:
+        monkeypatch.undo()
+        importlib.reload(store_mod)
 
 
 def test_a_half_written_event_is_not_indexed(azure):
@@ -624,7 +743,7 @@ def test_a_missing_gcs_file_is_not_indexed():
 # the search took 81.6s at the api — past the 60s Hosting cutoff. Large files are
 # now fetched as parallel ranges and reassembled in order.
 def test_a_large_gcs_file_is_fetched_as_parallel_ranges_and_reassembled(monkeypatch):
-    monkeypatch.setattr(store_mod, "GCS_DOWNLOAD_CHUNK_BYTES", 64)
+    monkeypatch.setattr(store_mod, "DOWNLOAD_CHUNK_BYTES", 64)
     bucket = FakeBucket("derivs")
     base = f"pre/e1/{EMB_SUBDIR}"
     faces = _npy(5)
@@ -647,7 +766,7 @@ def test_a_large_gcs_file_is_fetched_as_parallel_ranges_and_reassembled(monkeypa
 
 
 def test_a_short_range_fails_the_load_rather_than_corrupting_it(monkeypatch):
-    monkeypatch.setattr(store_mod, "GCS_DOWNLOAD_CHUNK_BYTES", 64)
+    monkeypatch.setattr(store_mod, "DOWNLOAD_CHUNK_BYTES", 64)
     bucket = FakeBucket("derivs")
     base = f"pre/e1/{EMB_SUBDIR}"
     bucket.put(f"{base}/{FILES['face']}", _npy(5))
