@@ -81,6 +81,17 @@ export function runObjectStoreContract(label: string, makeHarness: () => ObjectS
     });
   });
 
+  describe(`${label} — recordMd5`, () => {
+    it('keeps a known hash and is a no-op on a missing object', async () => {
+      const h = makeHarness();
+      h.seed(B, 'a.jpg', { body: 'hello' });
+      await h.store.recordMd5(B, 'a.jpg', '5d41402abc4b2a76b9719d911017c592');
+      expect((await h.store.head(B, 'a.jpg'))?.md5Hex).toBe('5d41402abc4b2a76b9719d911017c592');
+      await expect(h.store.recordMd5(B, 'nope.jpg', '5d41402abc4b2a76b9719d911017c592')).resolves.toBeUndefined();
+      expect(h.has(B, 'nope.jpg')).toBe(false);
+    });
+  });
+
   describe(`${label} — read`, () => {
     it('returns the whole object', async () => {
       const h = makeHarness();

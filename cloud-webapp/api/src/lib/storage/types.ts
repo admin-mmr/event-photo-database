@@ -162,6 +162,24 @@ export interface ObjectStore {
   remove(bucket: string, key: string): Promise<void>;
 
   /**
+   * True when the provider hashes every object itself (GCS), so `md5Hex` is
+   * known for anything committed. False on Azure, where `md5Hex` is known only
+   * after `recordMd5` — the worker then hashes the bytes itself (G4).
+   */
+  readonly computesMd5: boolean;
+
+  /**
+   * Record an md5 the API COMPUTED from the object's bytes, so later `head` /
+   * `list` calls report it (G4). Only ever pass a hash of bytes you read
+   * yourself — never one a client supplied. A missing object is a no-op.
+   *
+   * GCS: a no-op — it hashes every object itself, so `md5Hex` is already known.
+   * Azure: writes the `md5` blob index tag (the only md5 the Azure adapter
+   * trusts; a browser-committed blob otherwise reports `''`).
+   */
+  recordMd5(bucket: string, key: string, md5Hex: string): Promise<void>;
+
+  /**
    * Objects under `prefix`, at most `limit` of them (omit for all). Ordered by
    * key on both providers, which is what makes a capped count deterministic.
    */

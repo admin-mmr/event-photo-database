@@ -119,6 +119,11 @@ export class GcsStore implements ObjectStore {
     await this.file(bucket, key).delete({ ignoreNotFound: true });
   }
 
+  readonly computesMd5 = true;
+
+  /** No-op: GCS computes md5Hash for every object it stores. */
+  async recordMd5(): Promise<void> {}
+
   async list(bucket: string, opts: { prefix: string; limit?: number }): Promise<StoredObject[]> {
     const [files] = await this.storage.bucket(bucket).getFiles({
       prefix: opts.prefix,

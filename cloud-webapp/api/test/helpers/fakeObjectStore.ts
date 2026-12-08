@@ -158,6 +158,20 @@ export class FakeObjectStore implements ObjectStore {
     if (this.data.get(bucket)?.delete(key)) this.removed.push(key);
   }
 
+  /** GCS-like by default; set false to model Azure (the worker then hashes). */
+  computesMd5 = true;
+
+  /** Every recordMd5 call, so a test can assert the worker recorded its hash. */
+  readonly recordedMd5: Array<{ bucket: string; key: string; md5Hex: string }> = [];
+
+  /** Models Azure: a recorded hash fills in an unknown one (GCS would already know it). */
+  async recordMd5(bucket: string, key: string, md5Hex: string): Promise<void> {
+    this.guard(key);
+    this.recordedMd5.push({ bucket, key, md5Hex });
+    const entry = this.data.get(bucket)?.get(key);
+    if (entry && !entry.md5Hex) entry.md5Hex = md5Hex;
+  }
+
   async list(bucket: string, opts: { prefix: string; limit?: number }): Promise<StoredObject[]> {
     const entries = [...(this.data.get(bucket)?.entries() ?? [])]
       .filter(([key]) => key.startsWith(opts.prefix))
@@ -231,6 +245,8 @@ export class FakeObjectStore implements ObjectStore {
     this.sessions.length = 0;
     this.failOn.clear();
     this.protocol = 'gcs-resumable';
+    this.computesMd5 = true;
+    this.recordedMd5.length = 0;
   }
 }
 
