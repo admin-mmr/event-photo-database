@@ -43,10 +43,64 @@ vi.mock('../src/services/processBatchService.js', () => ({ processStagedBatch: v
 const { JOBS, JOB_ACTOR, isJobName } = await import('../src/jobs/registry.js');
 const { runJob } = await import('../src/jobs/main.js');
 const { env } = await import('../src/lib/config.js');
+const { setWakeQueuesForTest } = await import('../src/lib/tasks/wake.js');
 
 beforeEach(() => {
   for (const k of Object.keys(calls)) delete calls[k];
   vi.clearAllMocks();
+  setWakeQueuesForTest(null);
+});
+
+function wakeQueue() {
+  return {
+    enqueue: vi.fn(async () => 'queued' as const),
+    receive: vi.fn(async () => [{ messageId: 'm1', popReceipt: 'p1', dequeueCount: 1, envelope: null }]),
+    remove: vi.fn(async () => undefined),
+  };
+}
+
+describe('drain jobs with a wake queue (Azure, D14)', () => {
+  it('duplicates-drain drains until empty; a busy tick re-wakes later', async () => {
+    const q = wakeQueue();
+    setWakeQueuesForTest(new Map([['duplicates-drain', q as never]]));
+    mocks.drainDuplicateRemovalQueue
+      .mockResolvedValueOnce({ drained: true, finished: true })
+      .mockResolvedValueOnce({ drained: false });
+    await expect(JOBS['duplicates-drain']()).resolves.toMatchObject({ ticks: 2, end: 'idle' });
+    expect(q.remove).toHaveBeenCalledTimes(1);
+
+    mocks.drainDuplicateRemovalQueue.mockResolvedValueOnce({ drained: true, busy: true });
+    await expect(JOBS['duplicates-drain']()).resolves.toMatchObject({ ticks: 1, end: 'stalled', rewake: 'queued' });
+    expect(q.enqueue).toHaveBeenCalledWith(expect.objectContaining({ scheduleTime: expect.any(String) }));
+  });
+
+  it('folder-rebuild: zero processed with work left counts as held by another drainer', async () => {
+    const prev = env.MANAGED_FOLDERS_ENABLED;
+    (env as { MANAGED_FOLDERS_ENABLED?: string }).MANAGED_FOLDERS_ENABLED = 'true';
+    try {
+      const q = wakeQueue();
+      setWakeQueuesForTest(new Map([['folder-rebuild', q as never]]));
+      mocks.drainRebuildQueue
+        .mockResolvedValueOnce({ drained: true, processed: 1, failed: 0, remaining: 1, finished: false })
+        .mockResolvedValueOnce({ drained: true, processed: 0, failed: 0, remaining: 1, finished: false });
+      await expect(JOBS['folder-rebuild']()).resolves.toMatchObject({ ticks: 2, end: 'stalled' });
+    } finally {
+      (env as { MANAGED_FOLDERS_ENABLED?: string }).MANAGED_FOLDERS_ENABLED = prev;
+    }
+  });
+
+  it('folder-rebuild while managed folders are off still consumes its wakes', async () => {
+    const q = wakeQueue();
+    setWakeQueuesForTest(new Map([['folder-rebuild', q as never]]));
+    await expect(JOBS['folder-rebuild']()).resolves.toMatchObject({ skipped: 'not_enabled' });
+    expect(mocks.drainRebuildQueue).not.toHaveBeenCalled();
+    expect(q.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it('without a wake queue (GCP) each drain job is exactly one tick', async () => {
+    await JOBS['duplicates-drain']();
+    expect(mocks.drainDuplicateRemovalQueue).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('job registry', () => {

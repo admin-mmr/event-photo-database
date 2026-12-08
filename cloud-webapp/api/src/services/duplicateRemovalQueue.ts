@@ -46,6 +46,7 @@
 import { env } from '../lib/config.js';
 import { firestore } from '../lib/firestore.js';
 import { logger } from '../lib/logger.js';
+import { wakeJob } from '../lib/tasks/wake.js';
 import { getDriveToken, DRIVE_SCOPE_READWRITE } from './driveService.js';
 import { removeShortcutsForTargets } from './specialFoldersService.js';
 import { tryRebuildPublicFolderIndex } from './publicFolderIndexService.js';
@@ -238,6 +239,8 @@ export async function enqueueDuplicateRemoval(
     { batchId: ref.id, eventId, total: batch.total, notEnqueued: batch.notEnqueued, by: opts.createdBy },
     'duplicate removal batch enqueued',
   );
+  // Azure only (no-op on GCP, where the scheduler ticks): start the drain job.
+  await wakeJob('duplicates-drain', `batch ${ref.id}`);
   return {
     ok: true,
     message: `Queued ${batch.total} duplicate file(s) for removal in "${scan.data.eventName}"${

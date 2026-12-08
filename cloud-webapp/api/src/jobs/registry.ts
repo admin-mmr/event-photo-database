@@ -10,8 +10,8 @@
  *   job name             GCP trigger (scheduler → route)                         Azure trigger (D14)
  *   upload-copy          Cloud Tasks → /api/internal/process-batch               queue (KEDA azure-queue)
  *   index-scan           findme-index-scan → /api/admin/index-scan               scheduled, hourly
- *   duplicates-drain     findme-duplicates-drain → /api/admin/duplicates/drain   queue (wake on enqueue)
- *   folder-rebuild       findme-folder-rebuild → /api/admin/folders/rebuild-drain queue (wake on enqueue)
+ *   duplicates-drain     findme-duplicates-drain → /api/admin/duplicates/drain   queue `duplicates-drain-wake` (lib/tasks/wake.ts)
+ *   folder-rebuild       findme-folder-rebuild → /api/admin/folders/rebuild-drain queue `folder-rebuild-wake`
  *   upload-sweep         findme-upload-sweep → /api/admin/upload-recovery/sweep  scheduled, hourly
  *   deleted-purge        findme-deleted-purge → /api/admin/deleted-files/purge   scheduled, daily
  *   email-daily          findme-email-daily → /api/admin/email/daily             scheduled, daily
@@ -26,6 +26,7 @@ import { env } from '../lib/config.js';
 import { logger } from '../lib/logger.js';
 import { getUploadTaskQueue } from '../lib/tasks/index.js';
 import { StorageQueue } from '../lib/tasks/storageQueue.js';
+import { getWakeQueue, wakeJob } from '../lib/tasks/wake.js';
 import { recordAdminAudit } from '../services/adminAudit.js';
 import { recordAudit } from '../services/auditStore.js';
 import { runDailyDigest } from '../services/dailyDigestService.js';
@@ -38,6 +39,7 @@ import { sweepExpiredReferences } from '../services/referenceRetention.js';
 import { sweepNeverCompletedUploads } from '../services/uploadSweepService.js';
 import { processStagedBatch } from '../services/processBatchService.js';
 import { consumeUploadCopy } from './uploadCopyConsumer.js';
+import { runWokenDrain } from './wokenDrain.js';
 
 /** The actor recorded in audit rows a job writes (routes record the caller). */
 export const JOB_ACTOR = 'system:job';
@@ -60,14 +62,45 @@ export const JOBS = {
   // Scheduler body is {} → the route's defaults.
   'index-scan': () => runIndexScan({ activeWithinDays: 21, limit: 25, by: 'cron' }),
 
-  'duplicates-drain': () => drainDuplicateRemovalQueue(),
+  // Without a wake queue (GCP), one tick — what the scheduler's request does.
+  // With one (Azure), drain until empty and re-wake if work is left (wokenDrain.ts).
+  'duplicates-drain': async () => {
+    const queue = getWakeQueue('duplicates-drain');
+    if (!queue) return drainDuplicateRemovalQueue();
+    return runWokenDrain({
+      job: 'duplicates-drain',
+      queue,
+      wake: wakeJob,
+      tick: async () => {
+        const s = await drainDuplicateRemovalQueue();
+        // A leased tick always does work (trash or sweep); `busy` means another drainer has it.
+        return { drained: s.drained, progressed: !s.busy };
+      },
+    });
+  },
 
   'folder-rebuild': async () => {
     requireSheet();
+    const queue = getWakeQueue('folder-rebuild');
     if (env.MANAGED_FOLDERS_ENABLED !== 'true') {
-      return { skipped: 'not_enabled', drained: false, processed: 0, failed: 0, remaining: 0, finished: false };
+      const skipped = { skipped: 'not_enabled', drained: false, processed: 0, failed: 0, remaining: 0, finished: false };
+      // Still consume any wakes, so they don't keep starting executions.
+      if (queue) {
+        await runWokenDrain({ job: 'folder-rebuild', queue, wake: wakeJob, tick: async () => ({ drained: false, progressed: false }) });
+      }
+      return skipped;
     }
-    return drainRebuildQueue();
+    if (!queue) return drainRebuildQueue();
+    return runWokenDrain({
+      job: 'folder-rebuild',
+      queue,
+      wake: wakeJob,
+      tick: async () => {
+        const s = await drainRebuildQueue();
+        // Zero processed with work left = every event is claimed by another drainer.
+        return { drained: s.drained, progressed: s.processed > 0 || s.failed > 0 || s.finished };
+      },
+    });
   },
 
   // Scheduler body is {"apply": true}.
