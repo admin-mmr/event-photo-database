@@ -21,7 +21,7 @@ import type { DocumentStore } from '../lib/db/types.js';
 
 import { firestore } from '../lib/firestore.js';
 import { env, isTest } from '../lib/config.js';
-import { clientIp, rateLimitKeyForIp } from '../lib/clientIp.js';
+import { clientIp, rateLimitKeyForIp, type ClientIpVia } from '../lib/clientIp.js';
 import { logger } from '../lib/logger.js';
 import { hasVerifiedSignIn } from '../lib/signIn.js';
 
@@ -218,7 +218,7 @@ export type GuestIpLimitOutcome =
   | {
       readonly kind: 'allow' | 'would_block' | 'block';
       readonly key: string;
-      readonly via: 'hosting' | 'direct' | 'local';
+      readonly via: ClientIpVia;
       readonly decision: RateLimitDecision;
     };
 
@@ -275,6 +275,31 @@ function noteFrontEndHop(req: Request, resolved: ReturnType<typeof clientIp>): v
 }
 
 /**
+ * On Azure, `enforce` is held at `shadow` until AZURE_CLIENT_IP_VERIFIED is
+ * set — i.e. until a forged-header probe has shown the ACA ingress appends the
+ * real caller (AZURE_MIGRATION_DEV_PLAN.md G3). If it passed the header through
+ * instead, enforce would key on an address the bot picks (no limit at all), and
+ * if it put its own address last, every attendee would share one bucket and be
+ * 429'd together. GCP is unchanged: its chain was probed on 2026-11-02.
+ */
+let heldEnforceWarned = false;
+export function effectiveGuestIpLimitMode(
+  mode: GuestIpLimitMode,
+  provider: 'gcp' | 'azure',
+  azureVerified: boolean,
+): GuestIpLimitMode {
+  if (mode !== 'enforce' || provider !== 'azure' || azureVerified) return mode;
+  if (!heldEnforceWarned) {
+    heldEnforceWarned = true;
+    logger.warn(
+      'GUEST_IP_LIMIT_MODE=enforce held at shadow on Azure: set AZURE_CLIENT_IP_VERIFIED=true only after the ' +
+        'forged-header probe on the Container App passes (AZURE_MIGRATION_DEV_PLAN.md G3)',
+    );
+  }
+  return 'shadow';
+}
+
+/**
  * Per-IP limit for GUESTS on top of a per-uid limit. Place AFTER requireAuth
  * (needs `req.user` to exempt verified sign-ins) and BEFORE requireRecaptcha,
  * so an over-limit guest in enforce mode never costs a billed assessment.
@@ -293,8 +318,9 @@ export function guestIpRateLimit(opts: { bucket: string; limit: number; windowSe
       return;
     }
     let out: GuestIpLimitOutcome;
+    const mode = effectiveGuestIpLimitMode(env.GUEST_IP_LIMIT_MODE, env.CLOUD_PROVIDER, env.AZURE_CLIENT_IP_VERIFIED);
     try {
-      out = await decideGuestIpLimit(firestore(), req, { ...opts, mode: env.GUEST_IP_LIMIT_MODE });
+      out = await decideGuestIpLimit(firestore(), req, { ...opts, mode });
     } catch (err) {
       // See rateLimitMiddleware: an escaped throw here exits the process.
       logger.warn({ err, bucket: opts.bucket }, 'guest ip limiter threw — failing open');
@@ -309,7 +335,7 @@ export function guestIpRateLimit(opts: { bucket: string; limit: number; windowSe
       {
         ipLimit: {
           bucket: opts.bucket,
-          mode: env.GUEST_IP_LIMIT_MODE,
+          mode,
           outcome: out.kind === 'block' ? 'blocked' : 'would_block',
           key: out.key,
           via: out.via,

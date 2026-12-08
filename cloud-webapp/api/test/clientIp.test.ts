@@ -62,6 +62,30 @@ describe('clientIp', () => {
   });
 });
 
+// Azure (G3): the SPA calls the Container App directly; the ACA ingress appends
+// the connecting address, so the client is the LAST hop and Google's ranges
+// mean nothing.
+describe('clientIp on Azure', () => {
+  it('the last hop (appended by the ingress) is the client; a forged prefix is ignored', () => {
+    expect(clientIp(req(CLIENT), 'azure')).toEqual({ ip: CLIENT, via: 'aca' });
+    expect(clientIp(req(`${FORGED}, ${CLIENT}`), 'azure')).toEqual({ ip: CLIENT, via: 'aca' });
+    expect(clientIp(req(`1.1.1.1, ${FORGED}, ::ffff:${CLIENT}`), 'azure')).toEqual({ ip: CLIENT, via: 'aca' });
+  });
+
+  it('does not treat a Google front-end address specially: on Azure it is just a caller', () => {
+    expect(clientIp(req(`${CLIENT}, ${GFE}`), 'azure')).toEqual({ ip: GFE, via: 'aca' });
+  });
+
+  it('no X-Forwarded-For still falls back to the socket', () => {
+    expect(clientIp(req(undefined, '::ffff:127.0.0.1'), 'azure')).toEqual({ ip: '127.0.0.1', via: 'local' });
+  });
+
+  it('GCP is the default and is unchanged', () => {
+    expect(clientIp(req(`${CLIENT}, ${GFE}`))).toEqual(clientIp(req(`${CLIENT}, ${GFE}`), 'gcp'));
+    expect(clientIp(req(`${CLIENT}, ${GFE}`), 'gcp')).toEqual({ ip: CLIENT, via: 'hosting' });
+  });
+});
+
 describe('rateLimitKeyForIp', () => {
   it('keeps IPv4 as-is', () => {
     expect(rateLimitKeyForIp(CLIENT)).toBe(CLIENT);

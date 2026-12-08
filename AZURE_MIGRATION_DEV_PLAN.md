@@ -1073,6 +1073,13 @@ Each was added to GCP after the September plan and has no Azure path yet.
   **Verify with a forged-header probe on a real Container App before shipping**,
   exactly as was done for Hosting on 2026-11-02; until then keep
   `GUEST_IP_LIMIT_MODE=shadow` on Azure.
+  *Code done (2026-12-08):* `clientIp(req, provider)` returns the last hop
+  (`via: 'aca'`) on Azure; GCP unchanged. `GUEST_IP_LIMIT_MODE=enforce` is held at
+  shadow on Azure in code until `AZURE_CLIENT_IP_VERIFIED=true`. **The probe is
+  still owed** (step 4): from a known address, call a guest-limited route with
+  `X-Forwarded-For: 203.0.113.7` and read the `guest ip limit` / request log — the
+  key must be the caller's real address, never `203.0.113.7` and never an
+  Azure-internal one. Only then set the flag.
 - **G4 — md5 on Azure staging blobs.** The upload sweep deletes a leftover only when
   its md5 matches an indexed photo; Azure stores no md5 for browser-committed block
   blobs, so on Azure **every** leftover would be kept forever (safe, but staging

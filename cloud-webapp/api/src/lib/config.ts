@@ -289,6 +289,13 @@ const EnvSchema = z.object({
   //                        requests, never block; enforce — 429; off — skip.
   // Enforce is an owner decision made from shadow-mode logs, like reCAPTCHA.
   GUEST_IP_LIMIT_MODE: z.enum(['off', 'shadow', 'enforce']).default('shadow'),
+  // Azure only: set to "true" once a forged-header probe against the Container
+  // App shows its ingress appends the real caller to X-Forwarded-For (G3).
+  // Until then GUEST_IP_LIMIT_MODE=enforce is held at shadow on Azure.
+  AZURE_CLIENT_IP_VERIFIED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
   FINDME_SEARCH_IP_LIMIT: z.coerce.number().int().min(0).default(300),
   FINDME_SEARCH_IP_WINDOW_SEC: z.coerce.number().int().positive().default(3600),
   DOWNLOAD_IP_LIMIT_PER_DAY: z.coerce.number().int().min(0).default(500),

@@ -20,6 +20,16 @@
  * infra/scripts/refresh-google-front-end-ranges.sh) — a Google Cloud VM is in
  * goog.json too, and must not be trusted to name its own client.
  *
+ * Azure (CLOUD_PROVIDER=azure, AZURE_MIGRATION_DEV_PLAN.md G3/D6): there is no
+ * Hosting proxy — the SPA calls the Container App's FQDN directly, so the only
+ * proxy is the ACA ingress (Envoy), which APPENDS the connecting address. The
+ * client is therefore the LAST hop, whatever the caller put before it; Google's
+ * ranges mean nothing there (a GFE address would just be a caller). That rests
+ * on ACA appending rather than passing the header through, which must be
+ * confirmed with a forged-header probe on a real Container App — until then
+ * rateLimit.ts holds the guest limits in shadow on Azure
+ * (AZURE_CLIENT_IP_VERIFIED).
+ *
  * IPv6 clients are keyed by their /64: one subscriber is routinely handed a
  * whole /64, so a per-address key would be trivially rotated.
  *
@@ -30,6 +40,8 @@
 
 import { BlockList, isIP } from 'node:net';
 import type { Request } from 'express';
+
+import { env } from './config.js';
 
 import { GOOGLE_FRONT_END_RANGES } from './googleFrontEndRanges.js';
 
@@ -60,19 +72,25 @@ export function rateLimitKeyForIp(ip: string): string {
   return `${prefix.join(':')}::/64`;
 }
 
+export type ClientIpVia = 'hosting' | 'direct' | 'aca' | 'local';
+
 export interface ClientIp {
   /** The client's address, or undefined when it cannot be trusted. */
   readonly ip: string | undefined;
   /** `hosting` — via a Google front end; `direct` — caller connected itself;
-   *  `local` — no X-Forwarded-For (dev / tests). */
-  readonly via: 'hosting' | 'direct' | 'local';
+   *  `aca` — via the Azure Container Apps ingress; `local` — no
+   *  X-Forwarded-For (dev / tests). */
+  readonly via: ClientIpVia;
   /** True when what we would call the client is itself a Google front end —
    *  the range list is stale or the chain is odd. Never rate-limit on it: it
    *  would lump every Hosting visitor into one bucket. */
   readonly suspect?: true;
 }
 
-export function clientIp(req: Pick<Request, 'headers' | 'socket'>): ClientIp {
+export function clientIp(
+  req: Pick<Request, 'headers' | 'socket'>,
+  provider: 'gcp' | 'azure' = env.CLOUD_PROVIDER,
+): ClientIp {
   const raw = req.headers['x-forwarded-for'];
   const header = Array.isArray(raw) ? raw.join(',') : raw;
   const hops = (header ?? '')
@@ -86,6 +104,8 @@ export function clientIp(req: Pick<Request, 'headers' | 'socket'>): ClientIp {
   }
 
   const last = hops[hops.length - 1]!;
+  // Azure: the ingress appended the connecting address last; that is the client.
+  if (provider === 'azure') return { ip: last, via: 'aca' };
   if (isGoogleFrontEnd(last)) {
     const client = hops.length >= 2 ? hops[hops.length - 2]! : undefined;
     return client === undefined || isGoogleFrontEnd(client)
