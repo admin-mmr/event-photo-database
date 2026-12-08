@@ -91,6 +91,25 @@ def test_skips_managed_photos_videos_album_folders(monkeypatch):
     assert sorted(f["id"] for f in got) == ["a", "b"]
 
 
+def test_list_media_collects_videos_in_the_same_walk(monkeypatch):
+    """Real videos are listed beside images; the managed Videos folder's
+    shortcuts are not (they point at the real files listed elsewhere)."""
+    monkeypatch.setattr(drive, "SKIP_FOLDER_NAMES", frozenset())
+    vid = {"id": "v1", "name": "finish.mp4", "mimeType": "video/mp4", "md5Checksum": "v1"}
+    tree = {
+        "root": [_img("a", "real1.jpg"), _folder("club", "MMR"), _folder("vids", "Videos")],
+        "club": [vid, {**vid, "id": "v2", "name": "start.mov", "mimeType": "video/quicktime"},
+                 _shortcut("s1", "x.mp4")],
+        "vids": [_shortcut("s2", "finish.mp4")],
+    }
+    got = _client_for(tree).list_media("root")
+    assert [f["id"] for f in got["images"]] == ["a"]
+    assert sorted(f["id"] for f in got["videos"]) == ["v1", "v2"]
+    assert {f["relPath"] for f in got["videos"]} == {"MMR/finish.mp4", "MMR/start.mov"}
+    # list_images is unchanged: images only.
+    assert [f["id"] for f in _client_for(tree).list_images("root")] == ["a"]
+
+
 def test_is_skipped_folder_rules(monkeypatch):
     monkeypatch.setattr(drive, "SKIP_FOLDER_NAMES", frozenset({"extra_skip"}))
     for name in ("Photos_001", "photos_zzz", "  PHOTOS_042 ", "Videos", "album", "extra_skip"):

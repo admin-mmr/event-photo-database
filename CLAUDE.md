@@ -108,6 +108,24 @@
   it** (`web/src/lib/lightboxSave.ts`). It shows the ≤1600px `web` copy; an
   original is fetched only for a save (selected photos, or a tapped lightbox
   "Save to Photos", which is two taps on mobile for exactly this reason).
+- **Event videos are played and downloaded straight from Google Drive.** The
+  gallery's "🎬 Videos" page (`web/src/pages/EventVideos.tsx`) embeds Drive's
+  own player (`/file/d/<id>/preview`) and links downloads to
+  `drive.usercontent.google.com` (`web/src/lib/driveVideo.ts`). Videos get no
+  derivatives and no face recognition, and no video byte may flow through the
+  api or GCS — a race video is hundreds of MB. Keep these:
+  - **The list is written by the indexer, never walked by the api.**
+    `indexer/job.py` already walks the event's Drive tree; `list_media` collects
+    videos in the same walk and each run replaces `event_videos/<eventId>`
+    (capped at `MAX_EVENT_VIDEOS`). `GET /api/events/:id/videos` reads that one
+    doc. A big event's tree takes minutes to list — past the 60s Hosting cutoff.
+  - A video is listed only after the event's next index run (an upload triggers
+    one); one added to Drive by hand appears after a run that a photo change
+    starts, because index-scan's Drive signature counts images only.
+  - **A guest can play it only once the Drive file is "anyone with the link"**,
+    which the managed Videos-folder rebuild grants on every video it links. A
+    video not yet linked shows Drive's "request access" page in the player.
+
 - **The derivatives bucket runs Autoclass with an ARCHIVE floor** — unread
   objects go to Coldline at 90 days and Archive at 365, with no retrieval fees.
   It was hand-set; the record is now:
@@ -356,7 +374,7 @@
      survives just means the next `findme-drive-sync` tick recreates the event.
   5. **Firestore** → `events`, `photos`, `uploadLinks`, `upload_batches`,
      `upload_dedup`, `match_runs`, `match_feedback`, `upload_folder_counts`,
-     `specialFolders`.
+     `event_videos`, `specialFolders`.
 - **The tool:** `GET /api/admin/events/:eventId/delete-preview` reports the
   inventory; `POST /api/admin/events/:eventId/delete` is a dry run by default and,
   with `apply: true`, does the work. Admin UI: the Delete column on

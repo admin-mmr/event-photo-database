@@ -601,3 +601,39 @@ export const AdminReproduceResponseSchema = z.object({
   ),
 });
 export type AdminReproduceResponse = z.infer<typeof AdminReproduceResponseSchema>;
+
+// ── Event videos (GET /api/events/:id/videos) ─────────────────────────────────
+
+/**
+ * One video file of an event, as the indexer's Drive walk saw it
+ * (`event_videos/<eventId>`, written by indexer/job.py). Videos get no face
+ * recognition and no derivatives: playback and download go straight to Google
+ * Drive by `id`, so no video byte crosses Cloud Run, Hosting or GCS egress.
+ */
+export const EventVideoSchema = z.object({
+  /** The Drive file id. */
+  id: z.string(),
+  name: z.string().default(''),
+  mimeType: z.string().default(''),
+  clubName: z.string().default(''),
+  tag: z.string().default(''),
+  /** Bytes; 0 when Drive did not report a size. */
+  size: z.number().nonnegative().default(0),
+  /** Drive createdTime (ISO), '' when unknown. */
+  addedAt: z.string().default(''),
+  durationMs: z.number().int().positive().optional(),
+});
+export type EventVideo = z.infer<typeof EventVideoSchema>;
+
+export const ListVideosResponseSchema = z.object({
+  ok: z.literal(true),
+  eventId: z.string(),
+  eventName: z.string().default(''),
+  videos: z.array(EventVideoSchema),
+  /** Videos in Drive; above `videos.length` only when the list was capped. */
+  total: z.number().int().nonnegative().default(0),
+  truncated: z.boolean().default(false),
+  /** When the indexer last listed them; null = never (event not re-indexed yet). */
+  updatedAt: z.string().nullable().default(null),
+});
+export type ListVideosResponse = z.infer<typeof ListVideosResponseSchema>;

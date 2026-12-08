@@ -163,6 +163,10 @@ class FirestoreMeta:
         # Replaced whole, never merged: a batch folder that left Drive must drop out.
         self._db.collection(UPLOAD_FOLDERS_COLLECTION).document(event_id).set(doc)
 
+    def set_event_videos(self, event_id: str, doc: dict) -> None:
+        # Replaced whole, never merged: a video that left Drive must drop out.
+        self._db.collection(EVENT_VIDEOS_COLLECTION).document(event_id).set(doc)
+
     def upsert_photo(self, photo_id: str, doc: dict) -> None:
         self._db.collection("photos").document(photo_id).set(doc, merge=True)
 
@@ -301,6 +305,10 @@ class CosmosMeta:
         # Every field is in `doc`, so a shallow merge replaces the whole list.
         self._merge_write(UPLOAD_FOLDERS_COLLECTION, event_id, doc, event_id)
 
+    def set_event_videos(self, event_id: str, doc: dict) -> None:
+        # Every field is in `doc`, so a shallow merge replaces the whole list.
+        self._merge_write(EVENT_VIDEOS_COLLECTION, event_id, doc, event_id)
+
     def upsert_photo(self, photo_id: str, doc: dict) -> None:
         event_id = str(doc.get("eventId") or "")
         if not event_id:
@@ -430,6 +438,51 @@ def gallery_folders(photos_map: dict) -> list[dict]:
 UPLOAD_FOLDERS_COLLECTION = "upload_folder_counts"
 # Firestore's 1 MiB doc cap at ~100 bytes an entry, with headroom.
 MAX_UPLOAD_FOLDERS = 5000
+
+
+# The event's video files, listed (never embedded) for the gallery's Videos
+# page. One doc per event, replaced whole each run, read by
+# api/src/routes/videos.ts. The api never walks Drive for it: listing a big
+# event's tree takes minutes, the indexer is already doing exactly that walk.
+EVENT_VIDEOS_COLLECTION = "event_videos"
+# Firestore's 1 MiB doc cap at ~250 bytes an entry, with headroom.
+MAX_EVENT_VIDEOS = 3000
+
+
+def event_videos(videos: list[dict]) -> list[dict]:
+    """The gallery's video list, from the Drive walk's video files.
+
+    Byte-identical copies collapse to the first in relPath order (code point,
+    like the photo dedupe) so a re-uploaded clip is listed once. Club/tag come
+    off the path exactly as a photo's do (`folder_scope`).
+    """
+    seen: set[str] = set()
+    out: list[dict] = []
+    for f in sorted(videos, key=lambda v: v["relPath"]):
+        h = f.get("md5Checksum", "")
+        if h and h in seen:
+            continue
+        if h:
+            seen.add(h)
+        club, tag = folder_scope(f["relPath"])
+        meta = f.get("videoMediaMetadata") or {}
+        row = {
+            "id": f["id"],
+            "name": f.get("name", ""),
+            "mimeType": f.get("mimeType", ""),
+            "clubName": club,
+            "tag": tag,
+            "size": int(f.get("size") or 0),
+            "addedAt": f.get("createdTime") or f.get("modifiedTime") or "",
+        }
+        try:
+            dur = int(meta.get("durationMillis") or 0)
+        except (TypeError, ValueError):
+            dur = 0
+        if dur > 0:
+            row["durationMs"] = dur
+        out.append(row)
+    return out
 
 
 def upload_folders(photos_map: dict) -> list[dict]:
@@ -650,7 +703,7 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
         face_dim: int = 512, person_dim: int = 512, concurrency: int = 0) -> dict:
     """Index one event. All collaborators injected for testability.
 
-    drive: .list_images(folder_id) / .download(file_id)
+    drive: .list_media(folder_id) (or .list_images) / .download(file_id)
     blobs: BlobStore-like (write/read/exists)
     fs:    FirestoreMeta-like
     embed: bytes → {"faces": [{box, score, embedding}], "persons": [...]}
@@ -680,7 +733,14 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
     except Exception as exc:  # noqa: BLE001
         log.warning("event-name backfill skipped (%s)", exc)
 
-    files = sorted(drive.list_images(folder_id), key=lambda f: f["relPath"])
+    # One Drive walk for both: images are indexed, videos only listed (below).
+    # A drive without list_media (older fakes) simply lists no videos.
+    if hasattr(drive, "list_media"):
+        media = drive.list_media(folder_id)
+        listed_images, listed_videos = media["images"], media.get("videos", [])
+    else:
+        listed_images, listed_videos = drive.list_images(folder_id), None
+    files = sorted(listed_images, key=lambda f: f["relPath"])
     if cfg.limit:
         files = files[: cfg.limit]
     log.info("event %s: %d images in Drive folder %s", cfg.event_id, len(files), folder_id)
@@ -1050,6 +1110,22 @@ def run(cfg: Config, drive, blobs, fs, embed, model_version: str,
         })
     except Exception as exc:  # noqa: BLE001
         log.warning("upload folder counts write failed (non-fatal): %s", exc)
+
+    # ...and the Videos page's list, same best-effort terms. Skipped (not
+    # blanked) when the drive could not list videos at all.
+    if listed_videos is not None:
+        try:
+            from datetime import datetime, timezone
+            vids = event_videos(listed_videos)
+            fs.set_event_videos(cfg.event_id, {
+                "eventId": cfg.event_id,
+                "videos": vids[:MAX_EVENT_VIDEOS],
+                "total": len(vids),
+                "truncated": len(vids) > MAX_EVENT_VIDEOS,
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception as exc:  # noqa: BLE001
+            log.warning("event videos write failed (non-fatal): %s", exc)
 
     summary = {"eventId": cfg.event_id, "photoCount": len(photos_map),
                "faces": len(faces_meta), "persons": len(persons_meta),

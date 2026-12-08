@@ -194,6 +194,7 @@ const STR = {
 import { Events } from './pages/Events.js';
 import { Gallery } from './pages/Gallery.js';
 import { FindMe } from './pages/FindMe.js';
+import { EventVideos } from './pages/EventVideos.js';
 import { FeedbackAdmin } from './pages/FeedbackAdmin.js';
 import { AdminVerdicts } from './pages/AdminVerdicts.js';
 import { AdminUsers } from './pages/AdminUsers.js';
@@ -513,6 +514,7 @@ export function App(): JSX.Element {
           <Route path="/" element={<Events isGuest={isGuest} />} />
           <Route path="/events/:eventId" element={<Gallery />} />
           <Route path="/events/:eventId/findme" element={<FindMe />} />
+          <Route path="/events/:eventId/videos" element={<EventVideos />} />
           {/* Admin-only: guests have no admin email, so bounce them home
               instead of rendering an empty page the API would 403 anyway. */}
           <Route

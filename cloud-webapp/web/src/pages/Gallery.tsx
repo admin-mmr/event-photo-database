@@ -66,6 +66,7 @@ const STR = {
     done: 'Done',
     selectPhotos: 'Select photos',
     findMe: '📷 Find Me',
+    videos: '🎬 Videos',
     openAlbum: '📁 Open album in Drive',
     openAlbumClub: (club: string) => `📁 ${club} album`,
     allAlbums: '📑 All event folders',
@@ -132,6 +133,7 @@ const STR = {
     done: '完成',
     selectPhotos: '选择照片',
     findMe: '📷 人脸识别',
+    videos: '🎬 视频',
     openAlbum: '📁 在 Drive 中打开相册',
     openAlbumClub: (club: string) => `📁 ${club} 相册`,
     allAlbums: '📑 所有活动文件夹',
@@ -906,6 +908,12 @@ export function Gallery(): JSX.Element {
               {t.allAlbums}
             </a>
           )}
+          <Link
+            to={`/events/${eventId}/videos${club || tag ? `?${new URLSearchParams({ ...(club && { club }), ...(tag && { tag }) })}` : ''}`}
+            className="btn btn-light btn-sm"
+          >
+            {t.videos}
+          </Link>
           <Link to={`/events/${eventId}/findme`} className="btn btn-primary btn-sm">
             {t.findMe}
           </Link>

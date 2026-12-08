@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from blobs import BlobStore
-from job import EMB_DIR, FILES, MANIFEST, Config, folder_scope, run, upload_folders
+from job import EMB_DIR, FILES, MANIFEST, Config, event_videos, folder_scope, run, upload_folders
 
 MODEL_V = "test-model@1"
 DIM = 8
@@ -60,6 +60,7 @@ class FakeFS:
         self.states: list[dict] = []
         self.gallery_folders: list[dict] | None = None
         self.upload_folders: dict | None = None
+        self.event_videos: dict | None = None
 
     def get_event(self, event_id):
         return self.events.get(event_id)
@@ -79,6 +80,9 @@ class FakeFS:
 
     def set_upload_folders(self, event_id, doc):
         self.upload_folders = doc
+
+    def set_event_videos(self, event_id, doc):
+        self.event_videos = doc
 
     def upsert_photo(self, photo_id, doc):
         self.photos[photo_id] = {**self.photos.get(photo_id, {}), **doc}
@@ -591,6 +595,60 @@ def test_photos_carry_club_and_tag_and_event_gets_folder_counts(tmp_path):
         {"clubName": "MMR", "tag": "10K", "batchFolder": "b1", "count": 2},
         {"clubName": "MMR", "tag": "5K", "batchFolder": "b2", "count": 1},
     ]
+
+
+class FakeMediaDrive(FakeDrive):
+    """A FakeDrive that also lists videos, as DriveClient.list_media does."""
+
+    def __init__(self, files, videos):
+        super().__init__(files)
+        self.videos = videos
+
+    def list_media(self, folder_id):
+        return {"images": self.list_images(folder_id), "videos": list(self.videos)}
+
+
+def test_run_records_event_videos(tmp_path):
+    drive = FakeMediaDrive(
+        {"f1": {**drive_file("a.png", "m1", _png((200, 50, 50))), "relPath": "MMR/10K/b1/a.png"}},
+        [
+            {"id": "v2", "name": "b.mp4", "mimeType": "video/mp4", "md5Checksum": "h2",
+             "relPath": "MMR/10K/b1/b.mp4", "size": "2048", "createdTime": "2026-11-01T10:00:00Z",
+             "videoMediaMetadata": {"durationMillis": "61000"}},
+            {"id": "v1", "name": "a.mov", "mimeType": "video/quicktime", "md5Checksum": "h1",
+             "relPath": "Harriers/ALL/b3/a.mov", "size": "10"},
+        ],
+    )
+    fs = FakeFS(events={"ev1": {"driveFolderId": "folder123"}})
+    _run(drive, fs, BlobStore(str(tmp_path)))
+
+    assert fs.event_videos["eventId"] == "ev1"
+    assert fs.event_videos["total"] == 2 and fs.event_videos["truncated"] is False
+    assert [v["id"] for v in fs.event_videos["videos"]] == ["v1", "v2"]  # relPath order
+    assert fs.event_videos["videos"][1] == {
+        "id": "v2", "name": "b.mp4", "mimeType": "video/mp4", "clubName": "MMR", "tag": "10K",
+        "size": 2048, "addedAt": "2026-11-01T10:00:00Z", "durationMs": 61000,
+    }
+    # Videos are listed, never downloaded or embedded.
+    assert "v1" not in drive.downloads and "v2" not in drive.downloads
+
+
+def test_run_without_list_media_leaves_videos_untouched(tmp_path):
+    """An older drive that cannot list videos must not blank the stored list."""
+    drive = FakeDrive({"f1": {**drive_file("a.png", "m1", _png((1, 2, 3))), "relPath": "a.png"}})
+    fs = FakeFS(events={"ev1": {"driveFolderId": "folder123"}})
+    _run(drive, fs, BlobStore(str(tmp_path)))
+    assert fs.event_videos is None
+
+
+def test_event_videos_collapses_byte_identical_copies():
+    vids = [
+        {"id": "late", "name": "x.mp4", "relPath": "Z/x.mp4", "md5Checksum": "same"},
+        {"id": "early", "name": "x.mp4", "relPath": "A/x.mp4", "md5Checksum": "same"},
+        {"id": "nomd5", "name": "y.mp4", "relPath": "B/y.mp4"},
+        {"id": "nomd5b", "name": "y.mp4", "relPath": "C/y.mp4"},
+    ]
+    assert [v["id"] for v in event_videos(vids)] == ["early", "nomd5", "nomd5b"]
 
 
 def test_upload_folders_skips_shallow_paths():
