@@ -243,9 +243,19 @@ class DriveClient:
         """Recursively list real image files in a folder.
 
         Returns [{id, name, relPath, mimeType, md5Checksum, modifiedTime, size}].
+        A thin wrapper over `list_media`, which walks the tree once for both.
+        """
+        return self.list_media(folder_id, rel)["images"]
 
-        Two things are deliberately excluded so only real photo files are
-        indexed:
+    def list_media(self, folder_id: str, rel: str = "") -> dict[str, list[dict]]:
+        """Recursively list real image AND video files in a folder, in one walk.
+
+        Returns {"images": [...], "videos": [...]}, each item carrying relPath.
+        Videos are never embedded — they are only listed, so the gallery's
+        Videos page can show them (`event_videos/<eventId>`) without the api
+        walking Drive itself.
+
+        Two things are deliberately excluded so only real files are listed:
           - Shortcut files (mimeType application/vnd.google-apps.shortcut) are
             never indexed — their targets appear as real files elsewhere in the
             tree, so indexing the shortcut too would double-count the photo.
@@ -254,14 +264,16 @@ class DriveClient:
             they hold shortcuts and converted copies of photos that already
             live in the normal upload folders.
         """
-        items: list[dict] = []
+        images: list[dict] = []
+        videos: list[dict] = []
         page_token = None
         while True:
             params = {
                 "q": f"'{folder_id}' in parents and trashed=false",
                 "fields": ("nextPageToken,files(id,name,mimeType,md5Checksum,"
                            "modifiedTime,createdTime,size,"
-                           "imageMediaMetadata(time))"),
+                           "imageMediaMetadata(time),"
+                           "videoMediaMetadata(durationMillis,width,height))"),
                 "pageSize": 1000,
                 "supportsAllDrives": "true",
                 "includeItemsFromAllDrives": "true",
@@ -275,14 +287,18 @@ class DriveClient:
                 if mime == FOLDER_MIME:
                     if is_skipped_folder(f["name"]):
                         continue  # managed shortcut/copy folder — don't index it
-                    items += self.list_images(f["id"], rel=f"{rel_path}/")
+                    sub = self.list_media(f["id"], rel=f"{rel_path}/")
+                    images += sub["images"]
+                    videos += sub["videos"]
                 elif mime == SHORTCUT_MIME:
                     continue  # never index shortcuts (targets exist as real files)
                 elif mime.startswith("image/"):
-                    items.append({**f, "relPath": rel_path})
+                    images.append({**f, "relPath": rel_path})
+                elif mime.startswith("video/"):
+                    videos.append({**f, "relPath": rel_path})
             page_token = page.get("nextPageToken")
             if not page_token:
-                return items
+                return {"images": images, "videos": videos}
 
     def download(self, file_id: str) -> bytes:
         # Refresh the token once on 401 (same as _get_json): the DWD access

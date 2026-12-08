@@ -8,6 +8,7 @@ import { healthRouter } from './routes/health.js';
 import { meRouter } from './routes/me.js';
 import { eventsRouter } from './routes/events.js';
 import { galleryRouter } from './routes/gallery.js';
+import { videosRouter } from './routes/videos.js';
 import { findmeRouter } from './routes/findme.js';
 import { adminFindmeRouter } from './routes/adminFindme.js';
 import { adminVerdictsRouter } from './routes/adminVerdicts.js';
@@ -88,6 +89,7 @@ export function buildServer(): express.Express {
   app.use('/api', meRouter);
   app.use('/api', eventsRouter);
   app.use('/api', galleryRouter);
+  app.use('/api', videosRouter);
   app.use('/api', findmeRouter);
   app.use('/api', adminFindmeRouter);
   app.use('/api', adminVerdictsRouter);

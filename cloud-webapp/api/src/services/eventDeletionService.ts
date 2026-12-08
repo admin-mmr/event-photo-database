@@ -24,7 +24,8 @@
  *   5. Firestore caches                      → DELETED (`events`, `photos`,
  *                                              `uploadLinks`, `upload_batches`,
  *                                              `upload_dedup`, `match_runs`,
- *                                              `match_feedback`, `specialFolders`).
+ *                                              `match_feedback`, `specialFolders`,
+ *                                              `upload_folder_counts`, `event_videos`).
  *
  * NOT touched: staged volunteer uploads. A staged object can be the only copy of
  * a photo that never reached Drive, and deleting those is exactly what destroyed
@@ -74,6 +75,7 @@ const EVENT_SCOPED_COLLECTIONS = [
   'match_runs',
   'match_feedback',
   'upload_folder_counts',
+  'event_videos',
 ] as const;
 
 /** Firestore caps a batch at 500 writes; stay under it. */
