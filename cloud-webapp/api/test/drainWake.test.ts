@@ -22,7 +22,7 @@ function msg(id: string, dequeueCount = 1): ReceivedMessage {
 function fakeQueue(waiting: ReceivedMessage[] = []) {
   const removed: string[] = [];
   const queue = {
-    enqueue: vi.fn(async () => 'queued' as const),
+    enqueue: vi.fn(async (_task: { name: string; payload: unknown; scheduleTime?: string }) => 'queued' as const),
     receive: vi.fn(async () => waiting),
     remove: vi.fn(async (m: ReceivedMessage) => {
       removed.push(m.messageId);
@@ -49,7 +49,7 @@ describe('wakeJob (producer)', () => {
     setWakeQueuesForTest(new Map([['folder-rebuild', queue]]));
     await expect(wakeJob('folder-rebuild', 'batch b1')).resolves.toBe('queued');
     await wakeJob('folder-rebuild', 'batch b2');
-    const names = queue.enqueue.mock.calls.map((c) => (c as unknown as [{ name: string }])[0].name);
+    const names = queue.enqueue.mock.calls.map((c) => c[0].name);
     // Unique names: a wake must never be deduped against an earlier, consumed one.
     expect(new Set(names).size).toBe(2);
     expect(queue.enqueue.mock.calls[0]![0]).toMatchObject({ payload: { job: 'folder-rebuild', reason: 'batch b1' } });
@@ -62,7 +62,7 @@ describe('wakeJob (producer)', () => {
     setWakeQueuesForTest(new Map([['duplicates-drain', queue]]));
     const before = Date.now();
     await wakeJob('duplicates-drain', 'held', 300);
-    const at = Date.parse((queue.enqueue.mock.calls[0]![0] as { scheduleTime: string }).scheduleTime);
+    const at = Date.parse(queue.enqueue.mock.calls[0]![0].scheduleTime ?? '');
     expect(at).toBeGreaterThanOrEqual(before + 300_000);
   });
 
