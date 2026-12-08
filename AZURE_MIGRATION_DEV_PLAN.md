@@ -1103,6 +1103,13 @@ Each was added to GCP after the September plan and has no Azure path yet.
   match_condition=IfNotModified)` in `MATCHER_GCS_DOWNLOAD_PARALLEL` threads, a
   412 meaning "store replaced mid-download, retry next interval". Rename the env
   vars provider-neutrally, keeping the old names as aliases.
+  *Code done (2026-12-08):* `_read_azure` reads each file's properties, then
+  fetches `DOWNLOAD_CHUNK_BYTES` ranges `DOWNLOAD_PARALLEL` at a time, every one
+  with `If-Match` on that ETag — a mid-download replace fails 412 and the
+  existing retry / serve-cached path takes over. The container client is kept
+  per instance (it was rebuilt per call, refetching a token each version check).
+  Env vars are now `MATCHER_DOWNLOAD_{PARALLEL,DEADLINE_SEC}`; the
+  `MATCHER_GCS_DOWNLOAD_*` names are still honoured.
 - **G6 — logging and alerts.** Keep emitting the same JSON (`severity`, `alert`,
   `msg`, `err`); Container Apps ships stdout to Log Analytics unchanged. Port the 4
   policies in `infra/monitoring/` to KQL scheduled-query alerts (`severity in

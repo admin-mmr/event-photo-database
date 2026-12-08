@@ -46,25 +46,32 @@ STORE_CHECK_SEC = float(os.environ.get("MATCHER_STORE_CHECK_SEC", "60"))
 COLD_LOAD_RETRIES = 2
 COLD_LOAD_RETRY_SEC = 1.5
 
+def _env(name: str, legacy: str, default: str) -> str:
+    """`name`, else its pre-Azure `legacy` spelling (still honoured, so a
+    deployed MATCHER_GCS_* setting keeps working), else `default`."""
+    return os.environ.get(name) or os.environ.get(legacy) or default
+
+
 # How long one GCS download may keep retrying before it is abandoned. A reload
 # runs between requests, when Cloud Run gives the instance almost no CPU, so a
 # ~430 MB .npy can take minutes; the client's default 120s deadline threw the
 # transfer away part-way (256 MiB in, 2026-11-03 19:24) and the next check
 # started over from zero — new photos took ~50 min to become searchable.
-GCS_DOWNLOAD_DEADLINE_SEC = float(os.environ.get("MATCHER_GCS_DOWNLOAD_DEADLINE_SEC", "900"))
+# (Azure retries each ranged request through the SDK's own retry policy.)
+DOWNLOAD_DEADLINE_SEC = float(_env("MATCHER_DOWNLOAD_DEADLINE_SEC", "MATCHER_GCS_DOWNLOAD_DEADLINE_SEC", "900"))
 
-# Store files are downloaded in ranged pieces of this size, not one stream. A
-# single ~440 MB response broke at exactly 256 MiB every time and each retry
-# started over from byte 0 (2026-11-03 19:24 and 2026-11-04 03:55, the second
-# after 900s of retries); a piece that breaks is retried on its own. Must be a
-# multiple of 256 KiB (the storage client's rule).
-GCS_DOWNLOAD_CHUNK_BYTES = 32 * 1024 * 1024
+# Store files are downloaded in ranged pieces of this size, not one stream — on
+# both GCS and Azure. A single ~440 MB response broke at exactly 256 MiB every
+# time and each retry started over from byte 0 (2026-11-03 19:24 and 2026-11-04
+# 03:55, the second after 900s of retries); a piece that breaks is retried on
+# its own. Must be a multiple of 256 KiB (the GCS client's rule).
+DOWNLOAD_CHUNK_BYTES = 32 * 1024 * 1024
 
 # Pieces of one file fetched at once. Sequential pieces made a cold start — the
 # search that scales the matcher from zero waits for the whole ~930 MB store —
 # take 64s after model load on 2026-11-04 12:27, so the api answered at 81.6s,
 # past the 60s Hosting cutoff, and the user saw a failed search.
-GCS_DOWNLOAD_PARALLEL = int(os.environ.get("MATCHER_GCS_DOWNLOAD_PARALLEL", "8"))
+DOWNLOAD_PARALLEL = int(_env("MATCHER_DOWNLOAD_PARALLEL", "MATCHER_GCS_DOWNLOAD_PARALLEL", "8"))
 
 logger = logging.getLogger(__name__)
 
@@ -382,6 +389,7 @@ class EmbeddingStore:
         # deferred runner to pin the ordering.
         self._spawn = spawn or _start_reload_thread
         self._gcs_client = None
+        self._azure_containers: dict[tuple[str, str], object] = {}
 
     def load_event(self, event_id: str) -> EventEmbeddings:
         """The event's vectors, reloaded when the indexer has written a newer store.
@@ -547,9 +555,20 @@ class EmbeddingStore:
         blob = bucket.get_blob(f"{base}/{MANIFEST}")  # one metadata GET; None if absent
         return None if blob is None else blob.generation
 
+    def _container(self, account_url: str, container_name: str):
+        """The ContainerClient, kept for the instance (as `_gcs_client` is):
+        building one per call refetches a managed-identity token, and the
+        version check runs every `check_sec`."""
+        key = (account_url, container_name)
+        container = self._azure_containers.get(key)
+        if container is None:
+            container = _azure_container(account_url, container_name)
+            self._azure_containers[key] = container
+        return container
+
     def _version_azure(self, event_id: str, details: tuple[str, str, str]) -> object | None:
         account_url, container_name, prefix = details
-        container = _azure_container(account_url, container_name)
+        container = self._container(account_url, container_name)
         base = "/".join(p for p in (prefix, event_id, EMB_SUBDIR) if p)
         try:
             props = container.get_blob_client(f"{base}/{MANIFEST}").get_blob_properties()
@@ -635,7 +654,7 @@ class EmbeddingStore:
 
     def _download_pinned(self, blob) -> bytes:
         """The whole of `blob` (generation already pinned by get_blob), fetched as
-        GCS_DOWNLOAD_CHUNK_BYTES ranges, GCS_DOWNLOAD_PARALLEL at a time, each
+        DOWNLOAD_CHUNK_BYTES ranges, DOWNLOAD_PARALLEL at a time, each
         retried on its own. A ranged download cannot be checksummed as a whole;
         np.load and the manifest/vector length check in EventEmbeddings reject a
         damaged store instead."""
@@ -643,40 +662,89 @@ class EmbeddingStore:
 
         retry = self._download_retry()
         size = int(blob.size or 0)
-        if size <= GCS_DOWNLOAD_CHUNK_BYTES:
+        if size <= DOWNLOAD_CHUNK_BYTES:
             return blob.download_as_bytes(retry=retry, checksum=None)
         buf = bytearray(size)
 
         def fetch(start: int) -> None:
-            end = min(start + GCS_DOWNLOAD_CHUNK_BYTES, size) - 1  # inclusive, as GCS ranges are
+            end = min(start + DOWNLOAD_CHUNK_BYTES, size) - 1  # inclusive, as GCS ranges are
             piece = blob.download_as_bytes(start=start, end=end, retry=retry, checksum=None)
             if len(piece) != end - start + 1:
                 raise IOError(f"{blob.name}: range {start}-{end} returned {len(piece)} bytes")
             buf[start : end + 1] = piece
 
-        with ThreadPoolExecutor(max_workers=max(1, GCS_DOWNLOAD_PARALLEL)) as pool:
-            list(pool.map(fetch, range(0, size, GCS_DOWNLOAD_CHUNK_BYTES)))
+        with ThreadPoolExecutor(max_workers=max(1, DOWNLOAD_PARALLEL)) as pool:
+            list(pool.map(fetch, range(0, size, DOWNLOAD_CHUNK_BYTES)))
         return bytes(buf)
 
     @staticmethod
     def _download_retry():
         from google.cloud.storage.retry import DEFAULT_RETRY  # lazy, as in _gcs_base
 
-        return DEFAULT_RETRY.with_timeout(GCS_DOWNLOAD_DEADLINE_SEC)
+        return DEFAULT_RETRY.with_timeout(DOWNLOAD_DEADLINE_SEC)
 
     def _read_azure(self, event_id: str, details: tuple[str, str, str]) -> dict[str, bytes]:
         account_url, container_name, prefix = details
-        container = _azure_container(account_url, container_name)
+        container = self._container(account_url, container_name)
         base = "/".join(p for p in (prefix, event_id, EMB_SUBDIR) if p)
         out = {}
         for name in (MANIFEST, FILES["face"], FILES["person"]):
             blob = container.get_blob_client(f"{base}/{name}")
-            if not blob.exists():
-                raise FileNotFoundError(
-                    f"event '{event_id}' not indexed: {account_url}/{container_name}/{base}/{name} missing"
-                )
-            out[name] = blob.download_blob().readall()
+            # The properties read pins the download to that ETag, as get_blob
+            # pins a GCS generation: every ranged piece is then fetched with
+            # If-Match, so a file the indexer replaces mid-download fails 412
+            # (ResourceModifiedError) and the load is retried next interval —
+            # never a file stitched from two different index runs.
+            try:
+                props = blob.get_blob_properties()
+            except Exception as e:
+                if getattr(e, "status_code", None) == 404:
+                    raise FileNotFoundError(
+                        f"event '{event_id}' not indexed: {account_url}/{container_name}/{base}/{name} missing"
+                    ) from None
+                raise
+            out[name] = self._download_azure_pinned(blob, int(props.size or 0), props.etag)
         return out
+
+    @staticmethod
+    def _download_azure_pinned(blob, size: int, etag: str) -> bytes:
+        """The whole blob at `etag`, fetched as DOWNLOAD_CHUNK_BYTES ranges,
+        DOWNLOAD_PARALLEL at a time. Each range is its own request, retried by
+        the SDK on its own — one ~440 MB stream that breaks would restart from
+        byte 0 (the GCS failure of 2026-11-03). As on GCS, np.load and the
+        manifest/vector length check reject a damaged store."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if_match = _azure_if_not_modified()
+
+        def get(offset: int, length: int) -> bytes:
+            return blob.download_blob(
+                offset=offset, length=length, etag=etag, match_condition=if_match, max_concurrency=1
+            ).readall()
+
+        if size <= DOWNLOAD_CHUNK_BYTES:
+            # length=None would also work, but an explicit range keeps one code path.
+            return get(0, size) if size else b""
+        buf = bytearray(size)
+
+        def fetch(start: int) -> None:
+            length = min(DOWNLOAD_CHUNK_BYTES, size - start)
+            piece = get(start, length)
+            if len(piece) != length:
+                raise IOError(f"{blob.blob_name}: range {start}+{length} returned {len(piece)} bytes")
+            buf[start : start + length] = piece
+
+        with ThreadPoolExecutor(max_workers=max(1, DOWNLOAD_PARALLEL)) as pool:
+            list(pool.map(fetch, range(0, size, DOWNLOAD_CHUNK_BYTES)))
+        return bytes(buf)
+
+
+def _azure_if_not_modified():
+    """azure.core's MatchConditions.IfNotModified (sent as If-Match: <etag>).
+    Imported lazily, like the rest of the SDK, so GCS/local runs need no azure."""
+    from azure.core import MatchConditions
+
+    return MatchConditions.IfNotModified
 
 
 def _azure_container(account_url: str, container: str):
