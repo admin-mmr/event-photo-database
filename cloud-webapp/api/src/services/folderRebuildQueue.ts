@@ -27,6 +27,7 @@
 
 import { firestore } from '../lib/firestore.js';
 import { logger } from '../lib/logger.js';
+import { wakeJob } from '../lib/tasks/wake.js';
 import {
   rebuildEventPhotoFolders,
   migrateEventPhotoShortcutsToFiles,
@@ -245,6 +246,8 @@ export async function enqueueRebuild(
   };
   await ref.set(batch);
   logger.info({ batchId: ref.id, kind, total: eventIds.length, by: opts.createdBy }, 'rebuild batch enqueued');
+  // Azure only (no-op on GCP, where the scheduler ticks): start the drain job.
+  await wakeJob('folder-rebuild', `batch ${ref.id}`);
   return { id: ref.id, total: eventIds.length };
 }
 
@@ -281,6 +284,7 @@ export async function enqueueFullRebuild(
   };
   await ref.set(batch);
   logger.info({ batchId: ref.id, eventId, by: opts.createdBy }, 'full rebuild batch enqueued');
+  await wakeJob('folder-rebuild', `batch ${ref.id}`);
   return { id: ref.id, total: 1 };
 }
 

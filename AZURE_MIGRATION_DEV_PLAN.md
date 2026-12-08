@@ -1336,6 +1336,14 @@ nightly emulator job green, GCP prod unchanged for a week.
    drive-sync (daily), the Drive walk (hourly), email-daily, deleted-purge,
    upload-sweep (hourly), reference-retention (daily), calibration (monthly).
    **Created suspended.** Measure one tick's vCPU-s and confirm the D14 estimate.
+   The two drain jobs wake on queues `duplicates-drain-wake` and
+   `folder-rebuild-wake` (posted by `api/src/lib/tasks/wake.ts` when a batch is
+   queued). Each run drains until empty and re-posts a wake if work is left
+   (`api/src/jobs/wokenDrain.ts`), so set: KEDA `azure-queue`, `queueLength: 1`,
+   **`maxExecutions: 1`** (a second concurrent run only finds the lease held),
+   **replica timeout ≥ 2400 s** (20-min run budget + one 15-min rebuild tick; the
+   taken wake stays hidden 45 min, so a killed run is retried after that), and
+   retry limit 0 (the wake message is the retry).
 6. `provision-budget.sh` ($10/mo, 50/80/100 %, Log Analytics daily cap that
    keeps it under 5 GB/month). No ACR and no alert rules (D14).
 7. `assert-footprint.sh` (Rule 4).
