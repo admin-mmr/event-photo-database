@@ -28,6 +28,7 @@ function downloadSpy(svc: FakeBlobService): { ops: BlobOps; ranges: Array<{ offs
     getProperties: (c, k) => svc.getProperties(c, k),
     upload: (c, k, b, o) => svc.upload(c, k, b, o),
     deleteIfExists: (c, k) => svc.deleteIfExists(c, k),
+    setTags: (c, k, t) => svc.setTags(c, k, t),
     list: (c, p, l) => svc.list(c, p, l),
     sasUrl: (c, k, o) => svc.sasUrl(c, k, o),
     download: (c, k, range) => {
@@ -38,33 +39,55 @@ function downloadSpy(svc: FakeBlobService): { ops: BlobOps; ranges: Array<{ offs
   return { ops, ranges };
 }
 
-describe('Blob adapter — md5 normalization', () => {
-  it('converts the service\'s md5 BYTES to lowercase hex', async () => {
+describe('Blob adapter — md5 comes only from the api-written tag (G4)', () => {
+  it('reports the md5 tag as lowercase hex', async () => {
     const svc = new FakeBlobService();
     const store = new BlobStore(svc);
     svc.seed('c', 'a.jpg', { body: 'hello' });
     expect((await store.head('c', 'a.jpg'))?.md5Hex).toBe('5d41402abc4b2a76b9719d911017c592');
   });
 
-  it('reports NO hash for a blob a browser committed', async () => {
-    // Azure stores only the Content-MD5 the writer supplied, and the block-blob
-    // commit path does not supply one. This is the normal case for every
-    // volunteer upload on Azure, not an edge case — which is why '' has to mean
-    // "unknown" everywhere downstream and never "not a duplicate".
+  it('reports NO hash for a blob a browser committed and the api has not hashed', async () => {
+    // The normal case for every volunteer upload on Azure until the worker
+    // hashes it — which is why '' has to mean "unknown" everywhere downstream
+    // and never "not a duplicate".
     const svc = new FakeBlobService();
     const store = new BlobStore(svc);
     svc.seed('c', 'a.jpg', { body: 'hello', md5Hex: '' });
     expect((await store.head('c', 'a.jpg'))?.md5Hex).toBe('');
   });
 
-  it('rejects a hash that is not 16 bytes rather than passing on short hex', async () => {
+  it('IGNORES a Content-MD5 the uploader set — Azure does not verify it for block blobs', async () => {
+    // A browser with the upload SAS can commit any bytes with x-ms-blob-content-md5
+    // set to an indexed photo's hash. The dedup check and the upload sweep make
+    // delete decisions on md5, so that value must never be read.
     const svc = new FakeBlobService();
     const store = new BlobStore(svc);
-    svc.seed('c', 'a.jpg', { body: 'hello' });
-    // Corrupt the stored hash to a truncated one, as a proxy for a service that
-    // hands back something unexpected.
-    const blob = svc.containers.get('c')?.get('a.jpg');
-    if (blob) blob.contentMD5 = new Uint8Array([1, 2, 3]);
+    svc.seed('c', 'a.jpg', { body: 'junk', md5Hex: '', contentMd5Hex: '5d41402abc4b2a76b9719d911017c592' });
+    expect((await store.head('c', 'a.jpg'))?.md5Hex).toBe('');
+    expect((await store.list('c', { prefix: '' }))[0]?.metadata.md5Hex).toBe('');
+  });
+
+  it('recordMd5 tags the blob, and head and list report it from then on', async () => {
+    const svc = new FakeBlobService();
+    const store = new BlobStore(svc);
+    svc.seed('c', 'a.jpg', { body: 'hello', md5Hex: '' });
+    await store.recordMd5('c', 'a.jpg', '5D41402ABC4B2A76B9719D911017C592');
+    expect(svc.containers.get('c')?.get('a.jpg')?.tags).toEqual({ md5: '5d41402abc4b2a76b9719d911017c592' });
+    expect((await store.head('c', 'a.jpg'))?.md5Hex).toBe('5d41402abc4b2a76b9719d911017c592');
+    expect((await store.list('c', { prefix: '' }))[0]?.metadata.md5Hex).toBe('5d41402abc4b2a76b9719d911017c592');
+  });
+
+  it('recordMd5 refuses anything that is not an md5 hex digest', async () => {
+    const store = new BlobStore(new FakeBlobService());
+    await expect(store.recordMd5('c', 'a.jpg', 'abc')).rejects.toThrow(/md5/);
+  });
+
+  it('a malformed tag reads as unknown, not as a short hash', async () => {
+    const svc = new FakeBlobService();
+    const store = new BlobStore(svc);
+    svc.seed('c', 'a.jpg', { body: 'hello', md5Hex: '' });
+    await svc.setTags('c', 'a.jpg', { md5: 'abc' });
     expect((await store.head('c', 'a.jpg'))?.md5Hex).toBe('');
   });
 });
@@ -162,6 +185,49 @@ describe('Blob adapter — sdkOps', () => {
       }),
     } as unknown as Parameters<typeof sdkOps>[0];
   }
+
+  const tagSigner: SasSigner = { sign: async () => 'sig=x' };
+
+  it('fetches tags only when the blob has some, and lists with tags included', async () => {
+    let tagReads = 0;
+    let listOpts: unknown;
+    const withTags = sdkOps(
+      fakeSdk({
+        getProperties: async () => ({ contentLength: 3, tagCount: 1 }),
+        getTags: async () => {
+          tagReads++;
+          return { tags: { md5: '5d41402abc4b2a76b9719d911017c592' } };
+        },
+      }),
+      signer,
+    );
+    expect((await withTags.getProperties('c', 'a.jpg'))?.tags).toEqual({ md5: '5d41402abc4b2a76b9719d911017c592' });
+    expect(tagReads).toBe(1);
+
+    const noTags = sdkOps(fakeSdk({ getTags: async () => { tagReads++; return { tags: {} }; } }), tagSigner);
+    expect((await noTags.getProperties('c', 'a.jpg'))?.tags).toBeUndefined();
+    expect(tagReads).toBe(1);
+
+    const svc = fakeSdk();
+    const cc = svc.getContainerClient('c') as unknown as { listBlobsFlat: (o: unknown) => AsyncIterable<unknown> };
+    const orig = cc.listBlobsFlat;
+    (svc as unknown as { getContainerClient: () => unknown }).getContainerClient = () => ({
+      ...cc,
+      listBlobsFlat: (o: unknown) => {
+        listOpts = o;
+        return orig(o);
+      },
+    });
+    await sdkOps(svc, tagSigner).list('c', 'e1/');
+    expect(listOpts).toMatchObject({ includeTags: true });
+  });
+
+  it('setTags on a missing blob is a no-op; other errors propagate', async () => {
+    const gone = sdkOps(fakeSdk({ setTags: async () => { throw Object.assign(new Error('BlobNotFound'), { statusCode: 404 }); } }), tagSigner);
+    await expect(gone.setTags('c', 'a.jpg', { md5: 'x' })).resolves.toBeUndefined();
+    const denied = sdkOps(fakeSdk({ setTags: async () => { throw Object.assign(new Error('AuthorizationPermissionMismatch'), { statusCode: 403 }); } }), tagSigner);
+    await expect(denied.setTags('c', 'a.jpg', { md5: 'x' })).rejects.toThrow(/Permission/);
+  });
 
   const signer: SasSigner = { sign: async () => 'sig=abc&se=later' };
 

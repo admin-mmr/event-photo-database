@@ -20,16 +20,19 @@
  *
  * ── Three places Azure genuinely differs from GCS ─────────────────────────
  *
- * 1. **md5 can be missing.** GCS computes `md5Hash` for every object it stores.
- *    Azure stores only the `Content-MD5` the *writer* supplied, and a browser
- *    committing a block blob does not supply one — so `md5Hex` is `''` for
- *    volunteer uploads. The interface says `''` means *unknown*, and both
- *    readers already handle it: `enqueueStagedBatch` falls back to the
- *    name+size dedup key (the same fallback it uses for a file Drive did not
- *    hash) and `strandedObjects` treats an unhashed object as still owed a
- *    copy. That is fail-safe in the direction that matters — an extra Drive
- *    copy is recoverable by the duplicate tool, a skipped one loses a photo —
- *    but it does mean Azure leans on the weaker dedup key. **Verify in AZ4.**
+ * 1. **md5 comes from a server-written TAG, never from Content-MD5.** GCS
+ *    computes `md5Hash` itself for every object. Azure stores whatever
+ *    `Content-MD5` the *writer* supplied and, for a block blob, never checks it
+ *    ("This hash isn't validated" — Put Block List docs). The writer of a staged
+ *    upload is the volunteer's browser, so that value is the uploader's to
+ *    choose, and the duplicate check and the upload sweep make DELETE decisions
+ *    on md5. So this adapter ignores Content-MD5 entirely and reports the blob
+ *    index tag `md5` (MD5_TAG), which only the api writes (`recordMd5`, after
+ *    hashing the bytes itself): setting a tag needs the SAS `t` permission, and
+ *    upload sessions get `rcw`. With no tag, `md5Hex` is `''` — *unknown* —
+ *    which every reader already handles fail-safe (name+size dedup, "still owed
+ *    a copy"). The api identity therefore needs blob tags read/write on the
+ *    staging account (Storage Blob Data Contributor does not include them).
  * 2. **Put Block List overwrites metadata.** "When you call Put Block List to
  *    update an existing blob, the blob's existing properties and metadata are
  *    overwritten." So the api cannot pre-stamp metadata onto the blob and have
@@ -54,8 +57,11 @@ import type {
 export interface RawBlobProps {
   contentLength?: number | undefined;
   contentType?: string | undefined;
-  /** Azure hands md5 back as raw bytes, not base64 or hex. */
+  /** Azure hands md5 back as raw bytes. NOT trusted, never read: the writer
+   *  sets it and Azure does not verify it for block blobs (see note 1). */
   contentMD5?: Uint8Array | undefined;
+  /** Blob index tags; `md5` (MD5_TAG) is the api's own hash of the bytes. */
+  tags?: Record<string, string> | undefined;
   /** When the blob was created (first committed). */
   createdOn?: Date | undefined;
   metadata?: Record<string, string> | undefined;
@@ -71,6 +77,8 @@ export interface BlobOps {
   download(container: string, key: string, range?: { offset: number; count: number }): Promise<Buffer>;
   upload(container: string, key: string, body: Buffer, opts: { contentType: string }): Promise<void>;
   deleteIfExists(container: string, key: string): Promise<void>;
+  /** Replace the blob's index tags. A missing blob is a no-op. */
+  setTags(container: string, key: string, tags: Record<string, string>): Promise<void>;
   /** Blobs under `prefix`, ordered by name (the service guarantees this). */
   list(container: string, prefix: string, limit?: number): Promise<Array<{ key: string; props: RawBlobProps }>>;
   /**
@@ -87,21 +95,26 @@ export interface BlobOps {
   ): Promise<string>;
 }
 
+/** The blob index tag holding the api's own md5 of the bytes (note 1). */
+export const MD5_TAG = 'md5';
+
+const MD5_HEX = /^[0-9a-f]{32}$/;
+
 /**
- * Azure md5 bytes → the lowercase hex the photo index and Drive use. Anything
- * that isn't exactly 16 bytes is reported as `''` (unknown), matching the GCS
- * adapter — a short "hash" that matches nothing is worse than an absent one.
+ * The trusted md5: the `md5` tag, if it is exactly 32 lowercase hex chars.
+ * Anything else is `''` (unknown), matching the GCS adapter — a malformed
+ * "hash" that matches nothing is worse than an absent one.
  */
-function md5ToHex(bytes: Uint8Array | undefined): string {
-  if (!bytes || bytes.length !== 16) return '';
-  return Buffer.from(bytes).toString('hex').toLowerCase();
+function md5FromTags(tags: Record<string, string> | undefined): string {
+  const v = tags?.[MD5_TAG]?.toLowerCase() ?? '';
+  return MD5_HEX.test(v) ? v : '';
 }
 
 function normalize(props: RawBlobProps): ObjectMetadata {
   return {
     size: Number(props.contentLength ?? 0) || 0,
     contentType: props.contentType || 'application/octet-stream',
-    md5Hex: md5ToHex(props.contentMD5),
+    md5Hex: md5FromTags(props.tags),
     custom: { ...(props.metadata ?? {}) },
     createdMs: props.createdOn?.getTime() || 0,
   };
@@ -142,6 +155,15 @@ export class BlobStore implements ObjectStore {
     await this.ops.deleteIfExists(bucket, key);
   }
 
+  /** Azure never hashes for us in a way we can trust (note 1). */
+  readonly computesMd5 = false;
+
+  async recordMd5(bucket: string, key: string, md5Hex: string): Promise<void> {
+    const hex = md5Hex.toLowerCase();
+    if (!MD5_HEX.test(hex)) throw new Error(`recordMd5: not an md5 hex digest: ${md5Hex.slice(0, 40)}`);
+    await this.ops.setTags(bucket, key, { [MD5_TAG]: hex });
+  }
+
   async list(bucket: string, opts: { prefix: string; limit?: number }): Promise<StoredObject[]> {
     const blobs = await this.ops.list(bucket, opts.prefix, opts.limit);
     return blobs.map((b) => ({ key: b.key, metadata: normalize(b.props) }));
@@ -174,12 +196,19 @@ interface BlobServiceLike {
   getContainerClient(container: string): {
     getBlockBlobClient(key: string): {
       url: string;
-      getProperties(): Promise<RawBlobProps>;
+      getProperties(): Promise<RawBlobProps & { tagCount?: number | undefined }>;
+      getTags(): Promise<{ tags: Record<string, string> }>;
+      setTags(tags: Record<string, string>): Promise<unknown>;
       downloadToBuffer(offset?: number, count?: number): Promise<Buffer>;
       upload(body: Buffer, length: number, opts: unknown): Promise<unknown>;
       deleteIfExists(): Promise<unknown>;
     };
-    listBlobsFlat(opts: unknown): AsyncIterable<{ name: string; properties: RawBlobProps; metadata?: Record<string, string> }>;
+    listBlobsFlat(opts: unknown): AsyncIterable<{
+      name: string;
+      properties: RawBlobProps;
+      metadata?: Record<string, string>;
+      tags?: Record<string, string>;
+    }>;
   };
 }
 
@@ -208,9 +237,21 @@ export function sdkOps(service: BlobServiceLike, signer: SasSigner): BlobOps {
   return {
     async getProperties(container, key) {
       try {
-        return await blob(container, key).getProperties();
+        const props: RawBlobProps & { tagCount?: number | undefined } = await blob(container, key).getProperties();
+        // Properties carry only a tag COUNT; fetch the tags when there are any.
+        if (props.tagCount) props.tags = (await blob(container, key).getTags()).tags;
+        return props;
       } catch (err) {
         if (statusOf(err) === 404) return null;
+        throw err;
+      }
+    },
+
+    async setTags(container, key, tags) {
+      try {
+        await blob(container, key).setTags(tags);
+      } catch (err) {
+        if (statusOf(err) === 404) return;
         throw err;
       }
     },
@@ -233,11 +274,11 @@ export function sdkOps(service: BlobServiceLike, signer: SasSigner): BlobOps {
 
     async list(container, prefix, limit) {
       const out: Array<{ key: string; props: RawBlobProps }> = [];
-      const iter = service.getContainerClient(container).listBlobsFlat({ prefix, includeMetadata: true });
+      const iter = service.getContainerClient(container).listBlobsFlat({ prefix, includeMetadata: true, includeTags: true });
       for await (const item of iter) {
         // `metadata` sits beside `properties` on a list item, unlike
         // getProperties() which nests everything together.
-        out.push({ key: item.name, props: { ...item.properties, metadata: item.metadata } });
+        out.push({ key: item.name, props: { ...item.properties, metadata: item.metadata, tags: item.tags } });
         if (limit !== undefined && out.length >= limit) break;
       }
       return out;

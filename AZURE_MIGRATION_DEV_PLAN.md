@@ -1087,6 +1087,16 @@ Each was added to GCP after the September plan and has no Azure path yet.
   object to Drive — hash it in flight, and after Drive returns its own
   `md5Checksum`, write the matching value back as the blob's `Content-MD5`. Never
   trust a browser-supplied md5 for a delete decision.
+  *Code done (2026-12-08), changed from the above on reading the code:* (1) a
+  duplicate is skipped **before** any bytes are read, so hashing during the copy
+  would miss exactly the leftovers the sweep must clear — the worker now hashes
+  staged files ≤ 64 MiB **before** the duplicate check (the copy reuses those
+  bytes; still one read) and dedups on content like GCP; (2) Azure does not
+  verify a block blob's `Content-MD5` and the browser can set it, so `Content-MD5`
+  is **never read** — the hash is stored as the blob index tag `md5`
+  (`ObjectStore.recordMd5`), which an `rcw` upload SAS cannot write. Larger
+  videos keep the name+size key; staging lifecycle (14 d) bounds their
+  leftovers. Needs tags read/write for the api identity (step 3).
 - **G5 — matcher Azure read path.** `_read_azure` does one `readall()` per file:
   none of the 2026-11 fixes (parallel ranges, pinned to one version, retry by
   range) are there. Port them: `download_blob(offset, length, etag=…,
@@ -1329,7 +1339,9 @@ nightly emulator job green, GCP prod unchanged for a week.
    accounts (D11) with containers `derivatives`, `staging`, `uploads`, and the
    Storage Queues for D12/D14 (upload copy, duplicates, folder rebuild, index).
 2. `provision-identities.sh` — user-assigned identities per service; Blob Data
-   Contributor + Blob Delegator (api), Blob Data Reader (matcher), Contributor on
+   Contributor + Blob Delegator (api), plus blob index tags read/write on the
+   staging account for the api (`…/blobs/tags/read` + `/tags/write` in a custom
+   role — Contributor lacks them, and Data Owner is broader than needed; G4), Blob Data Reader (matcher), Contributor on
    the derivatives container (indexer, outfit-tagger), Cosmos Built-in Data
    Contributor, Storage Queue Data Contributor, the custom job-start role. Secrets are
    Container Apps secrets (D14).

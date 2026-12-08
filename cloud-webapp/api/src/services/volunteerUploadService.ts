@@ -16,7 +16,7 @@
  * session URI, or a per-blob SAS on Azure) and returns only that.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { env } from '../lib/config.js';
 import { objectStore } from '../lib/storage.js';
@@ -445,10 +445,9 @@ export interface BatchResult {
  * files, each of which then multiplied into its own Photos_NNN and Album
  * shortcut.
  *
- * An empty `md5Hex` means UNKNOWN, never "not a duplicate", and lands here. It
- * is the normal case for a file Drive did not hash — and, per
- * `lib/storage/blobStore.ts`, for every browser-committed blob on Azure, since
- * Azure only stores a Content-MD5 the writer supplied.
+ * An empty `md5Hex` means UNKNOWN, never "not a duplicate", and lands here. On
+ * Azure the worker hashes a fresh upload itself first (G4, see the loop), so
+ * this fallback is left for staged videos over INLINE_COPY_MAX_BYTES there.
  */
 export function dedupKey(name: string, size: number): string {
   return `${name.toLowerCase()}|${size}`;
@@ -608,7 +607,23 @@ export async function enqueueStagedBatch(
       // its own snapshot before either had written anything. Skip + clean up
       // rather than writing a second copy.
       const key = dedupKey(name, size);
-      const hash = meta.md5Hex;
+      // The store's hash, when it has one it can vouch for (GCS always; Azure
+      // only once the api has recorded one). Otherwise — every fresh upload on
+      // Azure (G4) — hash the bytes ourselves before the duplicate check, so
+      // Azure dedups on content like GCP instead of on the weaker name+size key,
+      // and record the hash on the staged object so a copy that is skipped or
+      // fails stays recognisable to the upload sweep and recovery. The copy
+      // below reuses these bytes, so a photo is still read once. Never a
+      // client-supplied md5: the browser can set that to anything.
+      let hash = meta.md5Hex;
+      let prefetched: Buffer | null = null;
+      if (!hash && !store.computesMd5 && size <= INLINE_COPY_MAX_BYTES) {
+        prefetched = await store.read(staging, objectName);
+        hash = createHash('md5').update(prefetched).digest('hex');
+        await store.recordMd5(staging, objectName, hash).catch((err) =>
+          logger.warn({ err, objectName }, 'could not record the staged object md5 (non-fatal)'),
+        );
+      }
       const seenAlready = hash ? seenHashes.has(hash) : seen.has(key);
       const candidate: ClaimInput = {
         eventId: link.eventId,
@@ -704,7 +719,7 @@ export async function enqueueStagedBatch(
           { token: await driveToken(), appProperties },
         );
       } else {
-        const bytes = await store.read(staging, objectName);
+        const bytes = prefetched ?? (await store.read(staging, objectName));
         uploaded = await uploadFileToDrive(destFolderId, name, contentType, bytes, { token: await driveToken(), appProperties });
       }
       // Point the claim at what it produced so an admin delete can release it.

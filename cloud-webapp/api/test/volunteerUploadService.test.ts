@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 import { FakeObjectStore } from './helpers/fakeObjectStore.js';
@@ -884,6 +885,86 @@ size: 100,
  * like at scale — one uploader's session re-landed into folders ~70s apart.
  * Every case below is a way the retry used to write a second copy.
  */
+// G4: on Azure the store reports no md5 for a browser-committed blob (the only
+// md5 there is the uploader's own Content-MD5, which is never trusted), so the
+// worker hashes the bytes itself before the duplicate check.
+describe('enqueueStagedBatch on a store that does not hash (Azure, G4)', () => {
+  const md5 = (n: number) => createHash('md5').update(Buffer.alloc(n)).digest('hex');
+
+  it('dedups on the md5 it computed, records it on the staged object, and reads the bytes once', async () => {
+    storage.computesMd5 = false;
+    const link = await validateUploadLink('tok-good');
+    stageObj('vol/ev1/ba/u1.jpg', {
+      size: 100,
+      contentType: 'image/jpeg',
+      metadata: { originalName: 'race-001.jpg', photographerName: 'Jane Doe' },
+    });
+    const reads = vi.spyOn(storage, 'read');
+
+    const res = await enqueueStagedBatch(link, 'ba', ['vol/ev1/ba/u1.jpg']);
+
+    expect(res).toMatchObject({ copied: 1 });
+    expect(storage.recordedMd5).toEqual([{ bucket: STAGING_BUCKET, key: 'vol/ev1/ba/u1.jpg', md5Hex: md5(100) }]);
+    expect(driveUploads[0]?.appProperties).toEqual({ uploadDedupKey: claimId('ev1', md5(100)) });
+    expect(reads).toHaveBeenCalledTimes(1);
+    reads.mockRestore();
+  });
+
+  it('catches the same bytes under another photographer\'s name (name+size would not)', async () => {
+    storage.computesMd5 = false;
+    const link = await validateUploadLink('tok-good');
+    stageObj('vol/ev1/bb/u1.jpg', { size: 100, contentType: 'image/jpeg', metadata: { originalName: 'a.jpg', photographerName: 'Jane' } });
+    stageObj('vol/ev1/bb/u2.jpg', { size: 100, contentType: 'image/jpeg', metadata: { originalName: 'b.jpg', photographerName: 'Sam' } });
+
+    const res = await enqueueStagedBatch(link, 'bb', ['vol/ev1/bb/u1.jpg', 'vol/ev1/bb/u2.jpg']);
+
+    expect(res).toMatchObject({ copied: 1, skippedDuplicates: 1 });
+  });
+
+  it('a skipped-but-unconfirmed copy keeps its staged object WITH the hash, so the sweep can recognise it later', async () => {
+    storage.computesMd5 = false;
+    const link = await validateUploadLink('tok-good');
+    stageObj('vol/ev1/bc/u1.jpg', { size: 100, contentType: 'image/jpeg', metadata: { originalName: 'a.jpg', photographerName: 'Jane' } });
+    // Another batch holds a live (unstamped) claim on these bytes.
+    await (await import('../src/services/uploadDedupService.js')).claimUploadedFile({
+      eventId: 'ev1',
+      dedupKey: md5(100),
+      name: 'x',
+      batchId: 'other',
+    });
+
+    const res = await enqueueStagedBatch(link, 'bc', ['vol/ev1/bc/u1.jpg']);
+
+    expect(res).toMatchObject({ copied: 0, skippedDuplicates: 1 });
+    expect(deleted).toEqual([]);
+    expect((await storage.head(STAGING_BUCKET, 'vol/ev1/bc/u1.jpg'))?.md5Hex).toBe(md5(100));
+  });
+
+  it('a big video is not read ahead: it keeps the name+size key and streams in chunks', async () => {
+    storage.computesMd5 = false;
+    const link = await validateUploadLink('tok-good');
+    stageObj('vol/ev1/bd/u1.mp4', {
+      size: 70 * 1024 * 1024,
+      contentType: 'video/mp4',
+      metadata: { originalName: 'v.mp4', photographerName: 'Jane' },
+    });
+
+    const res = await enqueueStagedBatch(link, 'bd', ['vol/ev1/bd/u1.mp4']);
+
+    expect(res).toMatchObject({ copied: 1 });
+    expect(storage.recordedMd5).toEqual([]);
+    expect(resumableUploads[0]).toMatchObject({ chunks: 3 });
+  });
+
+  it('GCS (the default) never re-hashes: a missing md5 there stays on the old path', async () => {
+    const link = await validateUploadLink('tok-good');
+    stageObj('vol/ev1/be/u1.jpg', { size: 100, contentType: 'image/jpeg', metadata: { originalName: 'a.jpg', photographerName: 'Jane' } });
+    await enqueueStagedBatch(link, 'be', ['vol/ev1/be/u1.jpg']);
+    expect(storage.recordedMd5).toEqual([]);
+    expect(driveUploads[0]?.appProperties).toEqual({ uploadDedupKey: claimId('ev1', 'cluba_jane_a.jpg|100') });
+  });
+});
+
 describe('enqueueStagedBatch retry safety', () => {
   const STALE_MS = 36 * 60 * 1000; // older than the service's 35-min staleness bar
 

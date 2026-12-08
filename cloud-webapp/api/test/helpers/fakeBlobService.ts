@@ -3,8 +3,9 @@
  * shared ObjectStore contract without an Azure account.
  *
  * The sibling of `fakeCosmos.ts`. It models the service in ITS OWN vocabulary —
- * `contentLength`, a `contentMD5` byte array, offset+count downloads, a 404 on a
- * missing blob — precisely so the normalization in `BlobStore` (md5 → hex,
+ * `contentLength`, a `contentMD5` byte array, index tags, offset+count downloads,
+ * a 404 on a missing blob — precisely so the normalization in `BlobStore` (md5
+ * from the server-written tag, never the writer's Content-MD5,
  * inclusive ranges, null-for-missing) is exercised rather than assumed. A fake
  * that already spoke the interface's language would test nothing.
  *
@@ -26,6 +27,8 @@ interface Blob {
   contentMD5?: Uint8Array | undefined;
   createdOn: Date;
   metadata: Record<string, string>;
+  /** Blob index tags. Only the api can set them (the upload SAS lacks `t`). */
+  tags: Record<string, string>;
 }
 
 /** A 404 shaped like the SDK's `RestError`, which is what `sdkOps` keys off. */
@@ -68,6 +71,7 @@ export class FakeBlobService implements BlobOps {
       contentMD5: b.contentMD5,
       createdOn: b.createdOn,
       metadata: { ...b.metadata },
+      ...(Object.keys(b.tags).length ? { tags: { ...b.tags } } : {}),
     };
   }
 
@@ -86,7 +90,13 @@ export class FakeBlobService implements BlobOps {
       contentMD5: new Uint8Array(createHash('md5').update(body).digest()),
       createdOn: new Date(),
       metadata: {},
+      tags: {},
     });
+  }
+
+  async setTags(container: string, key: string, tags: Record<string, string>): Promise<void> {
+    const b = this.blob(container, key);
+    if (b) b.tags = { ...tags }; // Set Blob Tags replaces the whole set; missing blob = no-op
   }
 
   async deleteIfExists(container: string, key: string): Promise<void> {
@@ -106,6 +116,7 @@ export class FakeBlobService implements BlobOps {
           contentMD5: b.contentMD5,
           createdOn: b.createdOn,
           metadata: { ...b.metadata },
+          ...(Object.keys(b.tags).length ? { tags: { ...b.tags } } : {}),
         },
       }));
     return limit === undefined ? all : all.slice(0, limit);
@@ -129,7 +140,10 @@ export class FakeBlobService implements BlobOps {
     opts: {
       body?: Buffer | string;
       contentType?: string;
+      /** The TRUSTED md5 (the api's `md5` tag); `''` = none recorded. */
       md5Hex?: string;
+      /** The untrusted Content-MD5 the writer (a browser) supplied, if any. */
+      contentMd5Hex?: string;
       custom?: Record<string, string>;
       createdMs?: number;
     } = {},
@@ -140,14 +154,15 @@ export class FakeBlobService implements BlobOps {
         : Buffer.isBuffer(opts.body)
           ? opts.body
           : Buffer.from(opts.body);
-    // `md5Hex: ''` models a browser-committed blob: bytes present, no hash.
+    // `md5Hex: ''` models a browser-committed blob the api has not hashed yet.
     const hex = opts.md5Hex ?? createHash('md5').update(body).digest('hex');
     this.container(container).set(key, {
       body,
       contentType: opts.contentType ?? 'application/octet-stream',
-      contentMD5: hex === '' ? undefined : new Uint8Array(Buffer.from(hex, 'hex')),
+      contentMD5: opts.contentMd5Hex ? new Uint8Array(Buffer.from(opts.contentMd5Hex, 'hex')) : undefined,
       createdOn: new Date(opts.createdMs ?? Date.now()),
       metadata: { ...(opts.custom ?? {}) },
+      tags: hex === '' ? {} : { md5: hex },
     });
   }
 
