@@ -3,7 +3,13 @@ import { describe, it, expect, vi } from 'vitest';
 import type { DocumentStore } from '../src/lib/db/types.js';
 import { fakeStore, type FakeStore } from './helpers/fakeDb.js';
 
-import { consumeRateLimit, decideGuestIpLimit, humanizeRetry, rateLimitDocId } from '../src/middleware/rateLimit.js';
+import {
+  consumeRateLimit,
+  decideGuestIpLimit,
+  effectiveGuestIpLimitMode,
+  humanizeRetry,
+  rateLimitDocId,
+} from '../src/middleware/rateLimit.js';
 
 /** The shared in-memory DocumentStore (see helpers/fakeDb.ts) — no bespoke
  *  double here, so these assertions hold for any adapter that satisfies the
@@ -168,5 +174,20 @@ describe('decideGuestIpLimit', () => {
     await decideGuestIpLimit(db, guest(`2001:db8:1:2::1, ${GFE}`), opts('enforce', 1), NOW);
     const sameSlash64 = await decideGuestIpLimit(db, guest(`2001:db8:1:2::99, ${GFE}`), opts('enforce', 1), NOW);
     expect(sameSlash64).toMatchObject({ kind: 'block', key: 'ip:2001:db8:1:2::/64' });
+  });
+});
+
+describe('effectiveGuestIpLimitMode (G3)', () => {
+  it('holds enforce at shadow on Azure until the client-IP probe is recorded as passed', () => {
+    expect(effectiveGuestIpLimitMode('enforce', 'azure', false)).toBe('shadow');
+    expect(effectiveGuestIpLimitMode('enforce', 'azure', true)).toBe('enforce');
+  });
+
+  it('never changes GCP, nor shadow/off anywhere', () => {
+    expect(effectiveGuestIpLimitMode('enforce', 'gcp', false)).toBe('enforce');
+    for (const mode of ['off', 'shadow'] as const) {
+      expect(effectiveGuestIpLimitMode(mode, 'azure', false)).toBe(mode);
+      expect(effectiveGuestIpLimitMode(mode, 'gcp', false)).toBe(mode);
+    }
   });
 });
