@@ -1,0 +1,14 @@
+{
+  "Name": "MMR Photos Job Starter",
+  "Description": "Start Container Apps job executions with a template override, and read their status. The api starts the indexer this way (JobRunner, G1); the GCP equivalent is roles/run.developer on the job.",
+  "IsCustom": true,
+  "Actions": [
+    "Microsoft.App/jobs/read",
+    "Microsoft.App/jobs/start/action",
+    "Microsoft.App/jobs/executions/read"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": ["/subscriptions/__SUBSCRIPTION__"]
+}

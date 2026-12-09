@@ -1,0 +1,23 @@
+{
+  "_comment": "mmrphotosstaging (D11). staging: volunteer uploads, deleted 14 days after upload (event-scale up raises it to 30). uploads: Find-Me selfies, deleted at 90 days; the daily retention sweep still enforces 30 days for minors (CLAUDE.md, a sweep, never a TTL).",
+  "rules": [
+    {
+      "enabled": true,
+      "name": "staging-expire",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["staging/"] },
+        "actions": { "baseBlob": { "delete": { "daysAfterCreationGreaterThan": 14 } } }
+      }
+    },
+    {
+      "enabled": true,
+      "name": "uploads-expire",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["uploads/"] },
+        "actions": { "baseBlob": { "delete": { "daysAfterCreationGreaterThan": 90 } } }
+      }
+    }
+  ]
+}

@@ -9,8 +9,39 @@ The Azure deployment of the same code that runs on GCP. Layout and rules come fr
 | `scripts/generate-cosmos-indexes.mjs` | The generator; CI runs it with `--check` and fails on drift | Live |
 | `cosmos-access-notes.md` | Why every Cosmos read/write goes through the api (replaces `firestore.rules`) | Reference |
 | `blob-access-notes.md` | The same for Blob storage (replaces `storage.rules`) | Reference |
-| `scripts/` | Provisioning and deploy scripts | Written in runbook step 3 |
-| `policies/` | Storage CORS / soft-delete / lifecycle and budget documents for the two accounts in D11 | Written in runbook step 3 |
+| `scripts/common.sh` | Names shared by every script; all overridable (`AZ_RG`, `NAME_SUFFIX`, …) for a scratch run | Step 3 |
+| `scripts/bootstrap.sh` | Providers, Log Analytics, Container Apps env (Consumption only), Cosmos + containers, the two storage accounts, queues | Step 3 |
+| `scripts/cosmos-containers.mjs` | Container list, partition keys and TTL read from the api's `PARTITION_KEYS` / `TTL_FIELDS` | Step 3 |
+| `scripts/provision-identities.sh` | One identity per service, least-privilege roles, the two custom roles | Step 3 |
+| `scripts/provision-storage-policy.sh` | CORS, soft delete, lifecycle per account (D11) | Step 3 |
+| `scripts/provision-budget.sh` | $10/month budget on `app=event-photos`, Log Analytics daily cap | Step 3 |
+| `scripts/assert-footprint.sh` | Rule 4: read the live state, fail on drift | Step 3 |
+| `policies/` | Lifecycle rules and the two custom role definitions | Step 3 |
+
+Order on a fresh resource group:
+
+```bash
+./cloud-webapp/infra/azure/scripts/bootstrap.sh
+```
+
+```bash
+./cloud-webapp/infra/azure/scripts/provision-identities.sh
+```
+
+```bash
+WEB_ORIGINS=https://<web-host> ./cloud-webapp/infra/azure/scripts/provision-storage-policy.sh
+```
+
+```bash
+BUDGET_EMAIL=<address> ./cloud-webapp/infra/azure/scripts/provision-budget.sh
+```
+
+```bash
+WEB_ORIGINS=https://<web-host> ./cloud-webapp/infra/azure/scripts/assert-footprint.sh
+```
+
+For the step 3 gate, run against a scratch group with `AZ_RG=<scratch> NAME_SUFFIX=<short> COSMOS_FREE_TIER=false`
+(storage account names are global, and a subscription has only one Cosmos free-tier account).
 
 The old `azure-webapp/` fork's scripts were not carried over: they predate the
 free-tier decision (D14) and the two-account storage plan (D11). Read one with

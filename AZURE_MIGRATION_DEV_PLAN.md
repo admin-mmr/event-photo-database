@@ -1388,6 +1388,32 @@ nightly emulator job green, GCP prod unchanged for a week.
 *Gate:* run 1→7 on an empty scratch resource group twice; the second run changes
 nothing; `assert-footprint.sh` passes; delete the scratch group.
 
+*Progress (2026-12-08):* items 1, 2, 3, 6 and the infra half of 7 are written
+(`bootstrap.sh`, `provision-identities.sh`, `provision-storage-policy.sh`,
+`provision-budget.sh`, `assert-footprint.sh`); 4, 5, 8 come next, once images are
+published to GHCR. Decisions taken while writing them:
+- **The api needed a second account URL** (`AZURE_STAGING_STORAGE_ACCOUNT_URL`,
+  `routeByBucket`): it took one, but D11 splits the containers across two.
+- **`PARTITION_KEYS` is the container list.** `event_videos` and
+  `upload_folder_counts` were missing; a test now scans api + Python sources so a
+  new collection cannot lack a container. 21 containers, under the 25 a
+  shared-throughput database allows.
+- **Own Log Analytics workspace** (`mmr-photos-logs`, East US, capped), not the
+  subscription's default one in Sweden Central: capping a shared workspace would
+  silence whatever else logs there.
+- **Shared-key access off** on both accounts; everything is Entra (user-delegation
+  SAS, managed identity). Queues are created through ARM so the deployer needs no
+  data role.
+- **Budget filters on tag `app=event-photos`**, which every script stamps; the
+  address comes from `BUDGET_EMAIL` (public repo).
+- The job-start role is granted on the resource group; narrow it to the jobs once
+  `provision-jobs.sh` creates them.
+- Found in the subscription: the existing `mmr-webapp` Static Web App is on the
+  **Standard** plan (~$9/month); D14 calls for Free. Decide before step 7.
+- **Open code item:** D14 has index-scan woken by a queue when `indexPendingAt` is
+  stamped; that wake is not written yet (only the two drains have one). Until it
+  is, index-scan runs on the hourly schedule.
+
 **Step 4 — Prove Google access from Azure (S).** Set the Container Apps secrets; run
 `verify-g1-dwd.sh` (Drive, Sheets, Gmail as the DWD subject) from a Container App.
 This is the one integration that cannot be faked. *Gate:* all three succeed.

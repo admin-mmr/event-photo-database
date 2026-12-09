@@ -1,0 +1,20 @@
+{
+  "_comment": "mmrphotosderiv (D11): tier by LAST ACCESS, the closest match to GCS Autoclass. Never Archive: Azure Archive is offline (hours to rehydrate), so a SAS to an archived photo would fail. A read moves a Cool blob back to Hot.",
+  "rules": [
+    {
+      "enabled": true,
+      "name": "derivatives-cool-then-cold",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["derivatives/"] },
+        "actions": {
+          "baseBlob": {
+            "enableAutoTierToHotFromCool": true,
+            "tierToCool": { "daysAfterLastAccessTimeGreaterThan": 30 },
+            "tierToCold": { "daysAfterLastAccessTimeGreaterThan": 90 }
+          }
+        }
+      }
+    }
+  ]
+}
