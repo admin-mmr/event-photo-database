@@ -1414,6 +1414,28 @@ published to GHCR. Decisions taken while writing them:
   stamped; that wake is not written yet (only the two drains have one). Until it
   is, index-scan runs on the hourly schedule.
 
+*Scratch gate run (2026-12-09), infra half: PASSED.* `bootstrap.sh`,
+`provision-identities.sh` and `provision-storage-policy.sh` ran on an empty
+`mmr-photos-scratch` group, then a second time: the resources, the 10 Azure RBAC
+grants, the 2 Cosmos data grants and the 2 custom roles were identical before and
+after, and `assert-footprint.sh` passed. The group was then deleted (the custom
+roles are subscription-scope and stay; production uses them). The budget script
+was not run (no alert address for a scratch group). Fixes the run forced:
+- A serverless account must be created with `--capacity-mode Serverless`; the
+  `EnableServerless` capability is refused by current API versions.
+- **Cosmos was out of capacity in East US** while everything else created there.
+  `COSMOS_LOCATION` (default `AZ_LOCATION`) moves only the Cosmos account; the
+  scratch run used `eastus2`. For production, retry East US first: the region
+  is fixed at creation, and a Cosmos account outside the apps' region adds a few
+  ms per call and bills inter-region data transfer.
+- A failed create leaves a `Failed` account that blocks every later call;
+  `bootstrap.sh` now stops on it with the delete command instead of a confusing
+  lookup error. It never deletes automatically.
+- `assert-footprint.sh` read the CLI's `"tierToArchive": null` as an Archive rule
+  and `90.0` as not 90; both checks are now null- and float-aware.
+- Container create/update costs ~33 s each, so a bootstrap pass is ~13 min.
+- Still unproven: the app/job half (items 4, 5) — it needs images.
+
 **Step 4 — Prove Google access from Azure (S).** Set the Container Apps secrets; run
 `verify-g1-dwd.sh` (Drive, Sheets, Gmail as the DWD subject) from a Container App.
 This is the one integration that cannot be faked. *Gate:* all three succeed.

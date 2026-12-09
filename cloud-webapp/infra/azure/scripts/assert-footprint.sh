@@ -56,11 +56,12 @@ for acct in "$DERIV_ACCOUNT" "$STAGING_ACCOUNT"; do
     "$(jq -r '[.properties.cors.corsRules[]?.allowedOrigins[] | select(. == "*")] | length' <<<"$svc")" "0"
   pol="$(az storage account management-policy show -g "$AZ_RG" --account-name "$acct" -o json)"
   check "$acct lifecycle never Archives (Azure Archive is offline)" \
-    "$(jq '[.. | objects | keys[] | select(test("[Aa]rchive"))] | length' <<<"$pol")" "0"
+    "$(jq '[.. | objects | to_entries[] | select((.key | test("[Aa]rchive")) and .value != null)] | length' <<<"$pol")" "0"
 done
+# The CLI returns every unset action as null and day counts as floats (90.0).
 check "derivatives tier to Cold by last access" \
-  "$(az storage account management-policy show -g "$AZ_RG" --account-name "$DERIV_ACCOUNT" \
-      --query "policy.rules[0].definition.actions.baseBlob.tierToCold.daysAfterLastAccessTimeGreaterThan" -o tsv)" "90"
+  "$(az storage account management-policy show -g "$AZ_RG" --account-name "$DERIV_ACCOUNT" -o json \
+      | jq '.policy.rules[0].definition.actions.baseBlob.tierToCold.daysAfterLastAccessTimeGreaterThan | if . == null then null else floor end')" "90"
 
 # ── Logs ──────────────────────────────────────────────────────────────────────
 cap="$(az monitor log-analytics workspace show -g "$AZ_RG" -n "$LOG_WORKSPACE" --query workspaceCapping.dailyQuotaGb -o tsv)"
