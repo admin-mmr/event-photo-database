@@ -38,6 +38,10 @@ DERIV_ACCOUNT="${DERIV_ACCOUNT:-mmrphotosderiv${NAME_SUFFIX}}"
 STAGING_ACCOUNT="${STAGING_ACCOUNT:-mmrphotosstaging${NAME_SUFFIX}}"
 # Container names = the api's bucket env vars on Azure (DERIVATIVES_BUCKET, …).
 DERIV_CONTAINER="derivatives"
+# Model weights, private. The public GHCR images carry none (buffalo_l may not be
+# redistributed); matcher + indexer fetch them at start (matcher/models/fetch.py,
+# MODEL_BLOB_URL). Outside the derivatives lifecycle rule, which is prefix-scoped.
+MODELS_CONTAINER="models"
 STAGING_CONTAINER="staging"
 UPLOADS_CONTAINER="uploads"
 

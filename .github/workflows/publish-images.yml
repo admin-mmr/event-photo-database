@@ -1,0 +1,145 @@
+name: Publish images to GHCR (Azure)
+
+# Builds the api, matcher and indexer images and publishes them as PUBLIC
+# packages on GitHub Container Registry, which is where Azure Container Apps
+# pulls them from (AZURE_MIGRATION_DEV_PLAN.md D14: free for public images, the
+# repo is public and AGPL, and ACA needs no registry credential). GCP is not
+# affected: Cloud Run keeps deploying its own private Artifact Registry images
+# through the deploy-*.yml workflows.
+#
+# THE IMAGES CARRY NO MODEL WEIGHTS — and this workflow refuses to push one that
+# does. The InsightFace buffalo_l files (det_10g.onnx, w600k_r50.onnx) are used
+# under a licence-fee waiver for this app, and our licence request said
+# "inference only, no redistribution" (NOTICE). A public image is redistribution.
+# The Dockerfiles stay as they are (GCP bakes the weights in); here the
+# model_files/ directories are created EMPTY, and on Azure each replica fetches
+# the weights from a private blob container at start (matcher/models/fetch.py,
+# MODEL_BLOB_URL; staged by infra/azure/scripts/stage-models.sh).
+#
+# Tags: `sha-<commit>` (what deploys pin) and `main` (newest). No pruning: public
+# GHCR storage is free, and deleting a version an idle app still points at would
+# break its next scale-from-zero, which pulls the image again.
+#
+# ONE-TIME, by an org owner, after the first push of each image: GHCR creates a
+# new package PRIVATE. Set each of event-photo-api / -matcher / -indexer to
+# Public (package settings → Change visibility). Until then ACA cannot pull it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'cloud-webapp/api/**'
+      - 'cloud-webapp/shared/**'
+      - 'cloud-webapp/package.json'
+      - 'cloud-webapp/package-lock.json'
+      - 'cloud-webapp/tsconfig.base.json'
+      - 'cloud-webapp/.dockerignore'
+      - 'cloud-webapp/matcher/**'
+      - 'cloud-webapp/indexer/**'
+      - '.github/workflows/publish-images.yml'
+  pull_request:
+    paths:
+      - 'cloud-webapp/api/Dockerfile'
+      - 'cloud-webapp/matcher/Dockerfile'
+      - 'cloud-webapp/indexer/Dockerfile'
+      - 'cloud-webapp/.dockerignore'
+      - 'cloud-webapp/matcher/.dockerignore'
+      - 'cloud-webapp/matcher/models/**'
+      - '.github/workflows/publish-images.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api
+            context: cloud-webapp
+            file: cloud-webapp/api/Dockerfile
+          - name: matcher
+            context: cloud-webapp/matcher
+            file: cloud-webapp/matcher/Dockerfile
+          - name: indexer
+            context: cloud-webapp
+            file: cloud-webapp/indexer/Dockerfile
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/event-photo-${{ matrix.name }}
+      PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The Dockerfiles COPY model_files/ unconditionally (GCP stages weights into
+      # it first). An empty directory keeps them building unchanged.
+      - name: Create EMPTY model_files directories
+        run: |
+          mkdir -p cloud-webapp/matcher/model_files
+          if [ -n "$(ls -A cloud-webapp/matcher/model_files)" ]; then
+            echo "::error::matcher/model_files is not empty in the checkout — refusing to build a public image"
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build (loaded locally for the weight check)
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ env.IMAGE }}:check
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      # The licence guard. Any .onnx (or the ONNX external-data sidecar) anywhere
+      # in the image fails the job before anything is pushed.
+      - name: Refuse to publish model weights
+        run: |
+          found="$(docker run --rm --entrypoint sh "$IMAGE:check" -c \
+            "find / -xdev \( -name '*.onnx' -o -name '*.onnx.data' \) -type f 2>/dev/null" || true)"
+          if [ -n "$found" ]; then
+            echo "::error::model weights found in the image; a public image must not carry them:"
+            echo "$found"
+            exit 1
+          fi
+          echo "no model weights in $IMAGE"
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Same inputs as the checked build, so every layer comes from the cache.
+      - name: Push
+        if: env.PUSH == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+            ${{ env.IMAGE }}:main
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.description=event-photo ${{ matrix.name }} (Azure; no model weights)
+          cache-from: type=gha,scope=${{ matrix.name }}
