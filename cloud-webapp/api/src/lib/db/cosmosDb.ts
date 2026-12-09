@@ -105,9 +105,64 @@ export const PARTITION_KEYS: Readonly<Record<string, string>> = {
   folderRebuildBatches: '/id',
   duplicateRemovalBatches: '/id',
   // Task dispatch ledger (lib/tasks/storageQueue.ts): one point read/create per
-  // task by name. Needs a container TTL on `expireAt` (step 3).
+  // task by name. Expires via TTL_FIELDS.
   task_dispatch: '/id',
 };
+
+/**
+ * Collections whose documents expire, and the field that says when (G7).
+ *
+ * Firestore deletes these through a TTL policy on the field. Cosmos has no
+ * field-based TTL: it expires an item `ttl` seconds after its last write, and
+ * only in a container whose TTL is switched on. So the adapter writes `ttl`
+ * from this field on EVERY write (Cosmos counts from the last write, so it is
+ * recomputed each time), and step 3's bootstrap must create each container
+ * listed here with `defaultTtl: -1` — on, but no expiry for items without a
+ * `ttl`. Without that setting Cosmos ignores the item's `ttl` and nothing
+ * expires.
+ *
+ * NEVER add `find_me_uploads`: a TTL deletes only the record and strands the
+ * selfie it points at (CLAUDE.md, "a sweep, never a TTL"). The retention sweep
+ * deletes object first, then record.
+ */
+export const TTL_FIELDS: Readonly<Record<string, string>> = {
+  rate_limits: 'expireAt',
+  task_dispatch: 'expireAt',
+};
+
+/** Epoch ms from a stored time value (Date, ISO string, or Timestamp-like). */
+function epochMs(v: unknown): number | null {
+  if (v instanceof Date) return v.getTime();
+  if (typeof v === 'string') {
+    const t = Date.parse(v);
+    return Number.isNaN(t) ? null : t;
+  }
+  const ts = v as { toMillis?: () => number } | null;
+  if (ts && typeof ts.toMillis === 'function') return ts.toMillis();
+  return null;
+}
+
+/**
+ * Seconds from `nowMs` until `expireAt`, as Cosmos `ttl` wants it: a positive
+ * integer, at least 1 (an already-past time expires at once — Cosmos rejects 0).
+ * Null when the value is not a time, so the item simply never expires — the
+ * same as a Firestore doc whose TTL field is missing or not a Timestamp.
+ */
+export function ttlSecondsUntil(expireAt: unknown, nowMs: number): number | null {
+  const at = epochMs(expireAt);
+  if (at === null) return null;
+  return Math.max(1, Math.ceil((at - nowMs) / 1000));
+}
+
+/** Add (or drop) `ttl` on a row about to be written to `collection`. */
+function withTtl(collection: string, row: DocData, nowMs = Date.now()): DocData {
+  const field = TTL_FIELDS[collection];
+  if (!field) return row;
+  const rest = { ...row };
+  delete rest.ttl;
+  const ttl = ttlSecondsUntil(rest[field], nowMs);
+  return ttl === null ? rest : { ...rest, ttl };
+}
 
 const DEFAULT_PARTITION_KEY = '/id';
 
@@ -116,7 +171,9 @@ export function partitionKeyPath(collection: string): string {
 }
 
 /** Cosmos system properties that are not part of the document body. */
-const SYSTEM_FIELDS = new Set(['id', '_rid', '_self', '_etag', '_ts', '_attachments']);
+/** `ttl` is the adapter's (TTL_FIELDS), never a body field — no collection uses
+ *  the name, and a doc read back must look as Firestore would return it. */
+const SYSTEM_FIELDS = new Set(['id', '_rid', '_self', '_etag', '_ts', '_attachments', 'ttl']);
 
 function stripSystemFields(row: DocData): DocData {
   const out: DocData = {};
@@ -354,7 +411,7 @@ class CosmosDocRef implements DocRef {
 
   /** The body as Cosmos stores it: caller fields plus the reserved `id`. */
   private toRow(body: DocData): DocData {
-    return { ...body, id: encodeDocId(this.id) };
+    return withTtl(this.collection, { ...body, id: encodeDocId(this.id) });
   }
 
   async set(data: DocInput, opts?: { merge?: boolean }): Promise<void> {
@@ -525,7 +582,7 @@ export class CosmosStore implements DocumentStore {
       body = w.merge ? { ...body, ...w.data } : { ...w.data };
     }
 
-    const row = { ...body, id: encodeDocId(ref.id) };
+    const row = withTtl(ref.collection, { ...body, id: encodeDocId(ref.id) });
 
     if (priorRead && !priorRead.existed) {
       // Read said "absent" — a plain upsert would clobber a doc created since.

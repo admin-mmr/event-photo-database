@@ -517,7 +517,7 @@ downstream needs them:
   provider-neutral; the job-start API surface is still GCP-specific.)*
 - ⬜ `uploadDispatch.ts`: Cloud Tasks | Azure Storage Queue behind the same flag
   (note `UPLOAD_DISPATCH_TO_WORKER` defaults off — inline path needs nothing).
-- ⬜ Logger: map pino `severity` fields for Azure Monitor ingestion.
+- ✅ Logger: no mapping needed — the JSON line is provider-neutral and KQL parses it (G7 note).
 - **Acceptance:** GCP deploy runs unchanged with `CLOUD_PROVIDER=gcp` (default);
   unit tests cover both credential modes (`api/test/googleCredentials.test.ts`,
   12 tests). ✅ for the credential module; the remaining ⬜ items above are the
@@ -1036,7 +1036,7 @@ different CPUs is not bit-identical; anything looser is a real difference).
 | Indexer writes `.npy` then manifest LAST; checkpoints in own prefix | GCS | Blob, same order (BlobStore) | `test_job.py` |
 | One indexer run per event (`indexState` claim, `indexPendingAt`) | Firestore txn | Cosmos ETag txn | `indexTrigger` tests |
 | Index trigger with env overrides | Cloud Run Jobs API, `run.developer` | ACA `jobs/start` with template override, role on the job (G1) | `JobRunner` contract |
-| `rate_limits` expiry | Firestore TTL on `expireAt` (Timestamp) | Cosmos container TTL — **adapter does not set `ttl` yet** (G7) | contract case |
+| `rate_limits` expiry | Firestore TTL on `expireAt` (Timestamp) | Cosmos item `ttl` written from `expireAt` on every write (`TTL_FIELDS`, G7); container `defaultTtl: -1` | `cosmosDb.test.ts` |
 | `find_me_uploads` — sweep, **never** TTL | scheduler | scheduled Job; **no** container TTL on that container | `referenceRetention` tests |
 | Client IP a bot cannot forge | Google front-end ranges | different front door (G3) | `clientIp.test.ts` per provider |
 | reCAPTCHA shadow, loud on config failure | reCAPTCHA Enterprise via API key | **unchanged** — a Google API, cloud-neutral (D13) | `recaptcha.test.ts` |
@@ -1122,6 +1122,15 @@ Each was added to GCP after the September plan and has no Azure path yet.
   container TTL (`defaultTtl: -1`) on `rate_limits` only, and have the adapter
   write `ttl` seconds derived from `expireAt`. Add a contract case. Do **not**
   enable TTL on `find_me_uploads` (same reason as on GCP).
+  *Code done (2026-12-08):* `TTL_FIELDS` in `cosmosDb.ts` (`rate_limits`,
+  `task_dispatch` → `expireAt`) is the one list; the adapter writes `ttl` on every
+  write path (set / create / update / transaction — Cosmos counts from the last
+  write, so it is recomputed each time) and strips it on read. A test pins that
+  `find_me_uploads` is never in it. **Logger mapping needs no code:** Container
+  Apps stores each stdout line raw and the G6 KQL alerts parse it, so the JSON is
+  already provider-neutral; `logShape.test.ts` now pins the shape both clouds'
+  alerts read (`severity` upper-case label, `message`, top-level `alert`, `err`).
+  KQL must match pino's labels — `WARN` and `FATAL`, not `WARNING`/`CRITICAL`.
 - **G8 — secrets.** Key Vault holds `SYNC-TRIGGER-TOKEN`, `-PREVIOUS`,
   `RECAPTCHA-API-KEY`, `CONSENT-POLICY-VERSION`, the Google SA key. Rewrite the
   rotation runbook for Key Vault refs (pin a version, then roll), and confirm on a
@@ -1342,7 +1351,8 @@ nightly emulator job green, GCP prod unchanged for a week.
 
 1. `bootstrap.sh` — Container Apps environment (**workload-profiles type, Consumption
    profile only**, existing Log Analytics workspace; images from GHCR, D14), Cosmos (free tier, containers + per-container index
-   policies from `cosmos-indexes.json`, TTL on `rate_limits`), the two storage
+   policies from `cosmos-indexes.json`, `defaultTtl: -1` on every container in
+   `TTL_FIELDS` — `rate_limits`, `task_dispatch` — else Cosmos ignores item `ttl`), the two storage
    accounts (D11) with containers `derivatives`, `staging`, `uploads`, and the
    Storage Queues for D12/D14 (upload copy, duplicates, folder rebuild, index).
 2. `provision-identities.sh` — user-assigned identities per service; Blob Data
