@@ -24,10 +24,22 @@ export async function initStorage(): Promise<void> {
   if (_store) return;
   if (env.CLOUD_PROVIDER !== 'azure') return;
   const { createBlobStore } = await import('./storage/blobStore.js');
-  _store = await createBlobStore({
-    accountUrl: env.AZURE_STORAGE_ACCOUNT_URL ?? '',
-    connectionString: env.AZURE_STORAGE_CONNECTION_STRING || undefined,
-  });
+  const connectionString = env.AZURE_STORAGE_CONNECTION_STRING || undefined;
+  const main = await createBlobStore({ accountUrl: env.AZURE_STORAGE_ACCOUNT_URL ?? '', connectionString });
+  const stagingUrl = env.AZURE_STAGING_STORAGE_ACCOUNT_URL;
+  if (!stagingUrl || connectionString) {
+    // One account (Azurite, or a deployment that has not split yet).
+    _store = main;
+    return;
+  }
+  // D11: volunteer staging + Find-Me selfies live in their own account (soft
+  // delete on, delete-after lifecycle); derivatives stay on the main one.
+  const { routeByBucket } = await import('./storage/routedStore.js');
+  const staging = await createBlobStore({ accountUrl: stagingUrl });
+  _store = routeByBucket(
+    { [env.VOLUNTEER_STAGING_BUCKET]: staging, [env.UPLOADS_BUCKET]: staging },
+    main,
+  );
 }
 
 export function objectStore(): ObjectStore {

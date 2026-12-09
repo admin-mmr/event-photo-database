@@ -44,6 +44,11 @@ const EnvSchema = z.object({
   // used verbatim as container names, so AZ3's provisioner must create
   // containers under exactly those names.
   AZURE_STORAGE_ACCOUNT_URL: z.string().optional(),
+  // D11: the second account, holding VOLUNTEER_STAGING_BUCKET and UPLOADS_BUCKET
+  // (soft delete ON, delete-after lifecycle); DERIVATIVES_BUCKET stays on
+  // AZURE_STORAGE_ACCOUNT_URL (soft delete OFF, Cool/Cold tiering). Those
+  // settings are per account on Azure, hence two. Unset = one account for all.
+  AZURE_STAGING_STORAGE_ACCOUNT_URL: z.string().optional(),
   // Connection string. Leave UNSET in deployed environments: the api
   // authenticates with its managed identity (Storage Blob Data Contributor for
   // the data plane, Storage Blob Delegator to mint user-delegation SAS), keeping
