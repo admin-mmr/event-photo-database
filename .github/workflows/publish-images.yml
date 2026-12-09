@@ -103,12 +103,16 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
-      # The licence guard. Any .onnx (or the ONNX external-data sidecar) anywhere
-      # in the image fails the job before anything is pushed.
+      # The licence guard: fails the job before anything is pushed. A model file
+      # (.onnx, or the .onnx.data external-weights sidecar) fails it when it is
+      # OUTSIDE a Python site-packages tree, or larger than 256 KB ANYWHERE.
+      # onnxruntime itself ships a few sub-kilobyte sample graphs
+      # (onnxruntime/datasets/sigmoid.onnx, …) — those are the only thing the size
+      # floor lets through; the smallest real weight we use is several MB.
       - name: Refuse to publish model weights
         run: |
           found="$(docker run --rm --entrypoint sh "$IMAGE:check" -c \
-            "find / -xdev \( -name '*.onnx' -o -name '*.onnx.data' \) -type f 2>/dev/null" || true)"
+            "find / -xdev \( -name '*.onnx' -o -name '*.onnx.data' \) -type f \( -size +256k -o ! -path '*/site-packages/*' \) 2>/dev/null" || true)"
           if [ -n "$found" ]; then
             echo "::error::model weights found in the image; a public image must not carry them:"
             echo "$found"
