@@ -50,20 +50,24 @@ dedicated="$(az containerapp env workload-profile list -g "$AZ_RG" -n "$ACA_ENV"
 [[ -z "$dedicated" ]] || die "environment has non-Consumption workload profiles ($dedicated) — D14 forbids them"
 
 # ── Cosmos ────────────────────────────────────────────────────────────────────
-log "cosmos account $COSMOS_ACCOUNT (free tier: $COSMOS_FREE_TIER)"
+log "cosmos account $COSMOS_ACCOUNT in $COSMOS_LOCATION (free tier: $COSMOS_FREE_TIER)"
 if ! exists az cosmosdb show -g "$AZ_RG" -n "$COSMOS_ACCOUNT"; then
   if [[ "$COSMOS_FREE_TIER" == "true" ]]; then
     # One free-tier account per subscription. Provisioned throughput, shared by
     # the database below (1,000 RU/s is the free allowance).
     az cosmosdb create -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --enable-free-tier true \
-      --default-consistency-level Session --locations regionName="$AZ_LOCATION" \
+      --default-consistency-level Session --locations regionName="$COSMOS_LOCATION" \
       --disable-key-based-metadata-write-access true --tags "$APP_TAG" -o none
   else
-    az cosmosdb create -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --capabilities EnableServerless \
-      --default-consistency-level Session --locations regionName="$AZ_LOCATION" \
+    az cosmosdb create -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --capacity-mode Serverless \
+      --default-consistency-level Session --locations regionName="$COSMOS_LOCATION" \
       --disable-key-based-metadata-write-access true --tags "$APP_TAG" -o none
   fi
 fi
+# A create that failed server-side (e.g. regional capacity) leaves an account in
+# provisioningState Failed that nothing can use. Never delete it automatically.
+state="$(az cosmosdb show -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --query provisioningState -o tsv)"
+[[ "$state" == "Succeeded" ]] || die "cosmos account $COSMOS_ACCOUNT is '$state'. If Failed, delete it (az cosmosdb delete -g $AZ_RG -n $COSMOS_ACCOUNT) and re-run, with COSMOS_LOCATION=<region> if the region was out of capacity"
 free_now="$(az cosmosdb show -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --query enableFreeTier -o tsv)"
 [[ "$(tr '[:upper:]' '[:lower:]' <<<"$free_now")" == "$COSMOS_FREE_TIER" ]] \
   || die "cosmos account free tier is $free_now, wanted $COSMOS_FREE_TIER (fixed at creation)"
