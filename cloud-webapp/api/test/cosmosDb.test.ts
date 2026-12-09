@@ -231,3 +231,36 @@ describe('Cosmos TTL from expireAt (G7)', () => {
     expect(ops.containers.get('photos')?.get('p')).not.toHaveProperty('ttl');
   });
 });
+
+// bootstrap.sh creates one Cosmos container per PARTITION_KEYS entry, so a
+// collection missing from the map would have no container on Azure.
+describe('PARTITION_KEYS is the complete container list', () => {
+  it('lists every collection the api and the Python services use', async () => {
+    const { readdirSync, readFileSync, statSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const root = new URL('../..', import.meta.url).pathname;
+    const files: string[] = [];
+    const walk = (dir: string, ext: string) => {
+      for (const name of readdirSync(dir)) {
+        if (name === 'node_modules' || name.startsWith('.')) continue;
+        const p = join(dir, name);
+        if (statSync(p).isDirectory()) walk(p, ext);
+        else if (p.endsWith(ext) && !/test_|\.test\./.test(name)) files.push(p);
+      }
+    };
+    walk(join(root, 'api/src'), '.ts');
+    for (const svc of ['indexer', 'matcher', 'outfit-tagger']) walk(join(root, svc), '.py');
+    const used = new Set<string>();
+    const patterns = [
+      /collection\(\s*['"]([A-Za-z_]+)['"]/g,
+      /COLLECTION\w*\s*=\s*['"]([A-Za-z_]+)['"]/g,
+    ];
+    for (const f of files) {
+      const src = readFileSync(f, 'utf8');
+      for (const re of patterns) for (const m of src.matchAll(re)) used.add(m[1]!);
+    }
+    expect(used.size).toBeGreaterThan(15); // the scan itself works
+    const missing = [...used].filter((c) => !(c in PARTITION_KEYS)).sort();
+    expect(missing).toEqual([]);
+  });
+});

@@ -74,7 +74,9 @@ import {
  * `cloud-webapp/infra/azure/cosmos-access-notes.md` to every collection the api
  * touches, choosing the field that queries actually filter on.
  *
- * Anything absent defaults to `/id`. Because point reads fall back to a
+ * This map is also the CONTAINER LIST: `infra/azure/scripts/bootstrap.sh` creates
+ * exactly these, so every collection the code touches must be listed (a test
+ * scans the sources). Anything absent defaults to `/id`. Because point reads fall back to a
  * cross-partition id query (see header note 1), a suboptimal choice here is an
  * RU cost, not a correctness bug — but changing a partition key after data
  * exists requires recreating the container and re-copying, so review this before
@@ -104,6 +106,9 @@ export const PARTITION_KEYS: Readonly<Record<string, string>> = {
   admin_audit: '/id',
   folderRebuildBatches: '/id',
   duplicateRemovalBatches: '/id',
+  // One doc per event, keyed by eventId (written by the indexer).
+  event_videos: '/id',
+  upload_folder_counts: '/id',
   // Task dispatch ledger (lib/tasks/storageQueue.ts): one point read/create per
   // task by name. Expires via TTL_FIELDS.
   task_dispatch: '/id',

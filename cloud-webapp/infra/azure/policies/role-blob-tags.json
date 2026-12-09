@@ -1,0 +1,13 @@
+{
+  "Name": "MMR Photos Blob Index Tags",
+  "Description": "Read and write blob index tags. The api stores the md5 it computed for a staged upload in a tag (G4) and signs SAS URLs with the t permission; Storage Blob Data Contributor lacks tags, and Data Owner is broader than needed.",
+  "IsCustom": true,
+  "Actions": [],
+  "NotActions": [],
+  "DataActions": [
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/tags/read",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/tags/write"
+  ],
+  "NotDataActions": [],
+  "AssignableScopes": ["/subscriptions/__SUBSCRIPTION__"]
+}
