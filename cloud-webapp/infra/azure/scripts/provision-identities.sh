@@ -12,7 +12,8 @@
 #                   the models container; Cosmos.
 # Nothing but stage-models.sh (run by a person) can WRITE the models container:
 # a service that could replace a weight could silently change every embedding.
-#   outfit-tagger:  Blob Data Contributor on the derivatives CONTAINER.
+#   outfit-tagger:  Blob Data Contributor on the derivatives CONTAINER, Reader on
+#                   the models container (its encoders live under outfit/).
 #
 # Secrets are Container Apps secrets, not Key Vault (D14), so no vault roles.
 #
@@ -116,5 +117,6 @@ cosmos_grant "$INDEXER"
 
 log "outfit-tagger ($ID_OUTFIT)"
 grant "$OUTFIT" "Storage Blob Data Contributor" "$DERIV_CONTAINER_SCOPE"
+grant "$OUTFIT" "Storage Blob Data Reader" "$MODELS_CONTAINER_SCOPE"
 
 log "done"

@@ -13,8 +13,8 @@ The Azure deployment of the same code that runs on GCP. Layout and rules come fr
 | `scripts/bootstrap.sh` | Providers, Log Analytics, Container Apps env (Consumption only), Cosmos + containers, the two storage accounts, queues | Step 3 |
 | `scripts/cosmos-containers.mjs` | Container list, partition keys and TTL read from the api's `PARTITION_KEYS` / `TTL_FIELDS` | Step 3 |
 | `scripts/provision-identities.sh` | One identity per service, least-privilege roles, the two custom roles | Step 3 |
-| `scripts/stage-models.sh` | Uploads the ONNX weights to the private `models` container; the public GHCR images carry none | Step 3 |
-| `../../../.github/workflows/publish-images.yml` | Builds api / matcher / indexer, refuses any image with model weights, pushes to GHCR on main | Step 3 |
+| `scripts/stage-models.sh` | Uploads the ONNX weights to the private `models` container (matcher/indexer at the root, outfit-tagger under `outfit/`); the public GHCR images carry none | Step 3 |
+| `../../../.github/workflows/publish-images.yml` | Builds api / matcher / indexer / outfit-tagger, refuses any image with model weights, pushes to GHCR on main | Step 3 |
 | `scripts/provision-storage-policy.sh` | CORS, soft delete, lifecycle per account (D11) | Step 3 |
 | `scripts/provision-budget.sh` | $10/month budget on `app=event-photos`, Log Analytics daily cap | Step 3 |
 | `scripts/assert-footprint.sh` | Rule 4: read the live state, fail on drift | Step 3 |
@@ -39,6 +39,17 @@ gcloud storage cp 'gs://mmr-data-pipeline-models/model_files/*' ./model_files/
 
 ```bash
 ./cloud-webapp/infra/azure/scripts/stage-models.sh ./model_files
+```
+
+The outfit-tagger's SigLIP encoders go under `outfit/`, the whole directory
+(each `.onnx` needs its `.onnx.data` beside it):
+
+```bash
+gcloud storage cp -r 'gs://mmr-data-pipeline-models/outfit/model_files' ./outfit/
+```
+
+```bash
+./cloud-webapp/infra/azure/scripts/stage-models.sh --outfit ./outfit/model_files
 ```
 
 ```bash

@@ -91,5 +91,6 @@ jobs:
       # at export time by scripts/export_siglip.py), so onnxruntime / opencv /
       # sentencepiece are deliberately NOT installed here — only what the tests
       # actually exercise. Keeps this job as light as the indexer's.
-      - run: pip install numpy Pillow flask pytest
+      # azure-core (pure Python) so test_model_fetch.py runs instead of skipping.
+      - run: pip install numpy Pillow flask pytest azure-core
       - run: pytest -v
