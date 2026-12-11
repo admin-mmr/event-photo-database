@@ -28,6 +28,10 @@ LOG_WORKSPACE="${LOG_WORKSPACE:-mmr-photos-logs${NAME_SUFFIX:+-$NAME_SUFFIX}}"
 
 COSMOS_ACCOUNT="${COSMOS_ACCOUNT:-mmr-photos-cosmos${NAME_SUFFIX:+-$NAME_SUFFIX}}"
 COSMOS_DATABASE="${COSMOS_DATABASE:-eventphotos}"
+# Cosmos can be out of capacity in a region ("high demand in East US",
+# 2026-12-09) while everything else creates fine there. Override only then;
+# the region is fixed at account creation.
+COSMOS_LOCATION="${COSMOS_LOCATION:-$AZ_LOCATION}"
 # true = the free tier (1,000 RU/s shared by the database + 25 GB, D14). Fixed
 # at account creation; cannot be changed afterwards.
 COSMOS_FREE_TIER="${COSMOS_FREE_TIER:-true}"

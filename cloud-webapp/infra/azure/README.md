@@ -43,6 +43,12 @@ WEB_ORIGINS=https://<web-host> ./cloud-webapp/infra/azure/scripts/assert-footpri
 For the step 3 gate, run against a scratch group with `AZ_RG=<scratch> NAME_SUFFIX=<short> COSMOS_FREE_TIER=false`
 (storage account names are global, and a subscription has only one Cosmos free-tier account).
 
+If Cosmos answers "high demand in East US region", that region is out of Cosmos
+capacity (seen 2026-12-09; everything else still created there). Set
+`COSMOS_LOCATION=eastus2` (or another region): only the Cosmos account moves.
+The failed create leaves an account in provisioning state `Failed`; `bootstrap.sh`
+stops on it rather than deleting anything, so delete that account by hand first.
+
 The old `azure-webapp/` fork's scripts were not carried over: they predate the
 free-tier decision (D14) and the two-account storage plan (D11). Read one with
 `git show 030dae8:azure-webapp/infra/scripts/<name>` if it helps while rewriting.
