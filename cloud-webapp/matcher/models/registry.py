@@ -142,6 +142,17 @@ def load_bundle(require_person_det: bool | None = None) -> ModelBundle:
         def _path(key: str) -> str:
             return os.path.join(d, _DEFAULT_FILES[key])
 
+        # Azure only (MODEL_BLOB_URL set): the public GHCR image carries no
+        # weights, so pull them from the private container first. A no-op on GCP,
+        # whose private image has them baked in. See fetch.py.
+        from .fetch import ensure_model_files
+
+        ensure_model_files(
+            d,
+            required=[_DEFAULT_FILES[k] for k in ("face_det", "face_emb", "person_emb")],
+            optional=[_DEFAULT_FILES["person_det"]],
+        )
+
         for key in ("face_det", "face_emb", "person_emb"):
             if not os.path.exists(_path(key)):
                 raise FileNotFoundError(

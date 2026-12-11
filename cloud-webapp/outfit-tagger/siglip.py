@@ -231,6 +231,11 @@ def load_encoders() -> EncoderBundle:
         if _bundle is not None:
             return _bundle
         d = model_dir()
+        # Azure only (MODEL_BLOB_URL set): the public GHCR image carries no
+        # weights, so copy them from the private container first. No-op on GCP.
+        from model_fetch import ensure_model_dir
+
+        ensure_model_dir(d)
         vision_path = os.path.join(d, VISION_FILE)
         if not os.path.exists(vision_path):
             raise FileNotFoundError(

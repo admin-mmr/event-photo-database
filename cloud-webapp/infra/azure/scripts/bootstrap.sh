@@ -130,8 +130,10 @@ for acct in "$DERIV_ACCOUNT" "$STAGING_ACCOUNT"; do
 done
 
 log "blob containers"
-az storage container-rm create --storage-account "$DERIV_ACCOUNT" -g "$AZ_RG" -n "$DERIV_CONTAINER" \
-  --public-access off -o none
+for c in "$DERIV_CONTAINER" "$MODELS_CONTAINER"; do
+  az storage container-rm create --storage-account "$DERIV_ACCOUNT" -g "$AZ_RG" -n "$c" \
+    --public-access off -o none
+done
 for c in "$STAGING_CONTAINER" "$UPLOADS_CONTAINER"; do
   az storage container-rm create --storage-account "$STAGING_ACCOUNT" -g "$AZ_RG" -n "$c" \
     --public-access off -o none

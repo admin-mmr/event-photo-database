@@ -2,13 +2,18 @@
 # provision-identities.sh — one user-assigned identity per service and the
 # least-privilege role assignments each needs (§6.5 step 3.2). Idempotent.
 #
-#   api (also runs every api-image job): Blob Data Contributor + Blob Delegator
-#     on both accounts; blob index tags read/write on the staging account (G4);
+#   api (also runs every api-image job): Blob Data Contributor on the
+#     derivatives CONTAINER and the staging account, Blob Delegator on both
+#     accounts (user-delegation SAS is account-scoped); blob index tags read/write on the staging account (G4);
 #     Queue Data Contributor on the staging account; Cosmos data contributor;
 #     the job-start role on the resource group (G1).
-#   matcher:        Blob Data Reader on the derivatives account.
-#   indexer:        Blob Data Contributor on the derivatives CONTAINER; Cosmos.
-#   outfit-tagger:  Blob Data Contributor on the derivatives CONTAINER.
+#   matcher:        Blob Data Reader on the derivatives account (store + models).
+#   indexer:        Blob Data Contributor on the derivatives CONTAINER, Reader on
+#                   the models container; Cosmos.
+# Nothing but stage-models.sh (run by a person) can WRITE the models container:
+# a service that could replace a weight could silently change every embedding.
+#   outfit-tagger:  Blob Data Contributor on the derivatives CONTAINER, Reader on
+#                   the models container (its encoders live under outfit/).
 #
 # Secrets are Container Apps secrets, not Key Vault (D14), so no vault roles.
 #
@@ -21,6 +26,7 @@ RG_SCOPE="$(rg_id)"
 DERIV_SCOPE="$(storage_account_id "$DERIV_ACCOUNT")"
 STAGING_SCOPE="$(storage_account_id "$STAGING_ACCOUNT")"
 DERIV_CONTAINER_SCOPE="$DERIV_SCOPE/blobServices/default/containers/$DERIV_CONTAINER"
+MODELS_CONTAINER_SCOPE="$DERIV_SCOPE/blobServices/default/containers/$MODELS_CONTAINER"
 
 identity() {
   local name="$1"
@@ -91,8 +97,9 @@ INDEXER="$(identity "$ID_INDEXER")"
 OUTFIT="$(identity "$ID_OUTFIT")"
 
 log "api ($ID_API)"
+grant "$API" "Storage Blob Data Contributor" "$DERIV_CONTAINER_SCOPE"
+grant "$API" "Storage Blob Data Contributor" "$STAGING_SCOPE"
 for scope in "$DERIV_SCOPE" "$STAGING_SCOPE"; do
-  grant "$API" "Storage Blob Data Contributor" "$scope"
   grant "$API" "Storage Blob Delegator" "$scope"
 done
 grant "$API" "MMR Photos Blob Index Tags" "$STAGING_SCOPE"
@@ -105,9 +112,11 @@ grant "$MATCHER" "Storage Blob Data Reader" "$DERIV_SCOPE"
 
 log "indexer ($ID_INDEXER)"
 grant "$INDEXER" "Storage Blob Data Contributor" "$DERIV_CONTAINER_SCOPE"
+grant "$INDEXER" "Storage Blob Data Reader" "$MODELS_CONTAINER_SCOPE"
 cosmos_grant "$INDEXER"
 
 log "outfit-tagger ($ID_OUTFIT)"
 grant "$OUTFIT" "Storage Blob Data Contributor" "$DERIV_CONTAINER_SCOPE"
+grant "$OUTFIT" "Storage Blob Data Reader" "$MODELS_CONTAINER_SCOPE"
 
 log "done"

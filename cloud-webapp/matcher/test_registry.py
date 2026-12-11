@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 def _fresh(monkeypatch, **env):
     """Re-import registry with a given environment (module-level env reads)."""
-    for key in ("MODEL_VERSION", "REQUIRE_PERSON_DET", "MODEL_DIR"):
+    for key in ("MODEL_VERSION", "REQUIRE_PERSON_DET", "MODEL_DIR", "MODEL_BLOB_URL"):
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)

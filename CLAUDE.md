@@ -1137,6 +1137,15 @@
   platform but `buffalo_l` ONLY — a new face model needs its own licence. Renewal
   is reviewed with InsightFace on 2027-12-01 (ROADMAP §1.1). We are grateful to
   them for supporting the clubs' free photo search.
+  - **Never publish the weights.** The waiver covers USE, and our licence
+    request said no redistribution. The Azure images on GHCR are PUBLIC, so they
+    carry no `.onnx` at all — `.github/workflows/publish-images.yml` fails the
+    build if one appears — and each Azure replica fetches the weights from the
+    private `models` blob container at start (`matcher/models/fetch.py`,
+    `MODEL_BLOB_URL`, staged by `infra/azure/scripts/stage-models.sh`; the
+    outfit-tagger likewise via `outfit-tagger/model_fetch.py`). The GCP
+    images keep them baked in because Artifact Registry is private. Don't
+    "simplify" the Azure path by baking them in.
 - **License: RESOLVED — the project is AGPL-3.0.** `8ebb394` relicensed MIT →
   AGPL-3.0 *because* the bundled Ultralytics YOLOv8 detector is AGPL and makes the
   combined work AGPL, so LICENSE and NOTICE now agree and YOLOv8 is the sanctioned
