@@ -1437,6 +1437,63 @@ was not run (no alert address for a scratch group). Fixes the run forced:
 - Container create/update costs ~33 s each, so a bootstrap pass is ~13 min.
 - Still unproven: the app/job half (items 4, 5) — it needs images.
 
+*Progress (2026-12-13): items 4 (less web) and 5 written*, sharing `aca.sh`:
+`deploy-api.sh`, `deploy-matcher.sh`, `deploy-indexer.sh`,
+`deploy-outfit-tagger.sh`, `provision-jobs.sh`. They were dry-run against a
+stubbed `az` and have not yet run against a real environment; that is the second
+half of the scratch gate. Decisions taken while writing them:
+- **Images are pinned to `sha-<commit>`** (default: origin/main's commit), and a
+  deploy first checks that GHCR serves that tag **anonymously**. That is how ACA
+  pulls, with no registry credential, so an unpublished commit or a package left
+  private fails the deploy instead of the first scale-up.
+- **`AZURE_CLIENT_ID` is set on every app and job.** Each runs as a user-assigned
+  identity, and `DefaultAzureCredential` cannot pick among those without it.
+- **Secrets are set on the api app only**, and only when the variable is exported,
+  so an unset variable never blanks one. `CONSENT_POLICY_VERSION` is a plain env
+  var here; it is a secret on GCP for historical reasons only. The api-image jobs
+  and the indexer copy what they need from the api app, so re-run
+  `provision-jobs.sh` / `deploy-indexer.sh` after changing a secret. The rotation
+  grace window carries over unchanged: export `SYNC_TRIGGER_TOKEN_PREVIOUS` to
+  open it.
+- **The matcher and outfit-tagger have internal ingress**, and
+  `assert-footprint.sh` now fails if either is external. They have no auth of their
+  own (`getIdTokenHeaders` returns none on Azure). An update refuses to flip
+  ingress; change it by hand, deliberately.
+- **Sizes (Consumption: 2 GiB per vCPU, at most 4/8):**
+
+  | Component | vCPU / GiB | Replicas, per-replica concurrency | Notes |
+  |---|---|---|---|
+  | api | 2 / 4 | 0–10, 80 | |
+  | matcher | 4 / 8 | 0–3, 4 | |
+  | outfit-tagger | 2 / 4 | 0–3, 4 | |
+  | outfit-prepare job | 4 / 8 | | 2 h timeout, 1 retry |
+  | indexer job | 4 / 8 | | `INDEX_CONCURRENCY=4`, 86400 s, 1 retry |
+  | api-image jobs | 1 / 2 | | |
+
+- **The job-start role is narrowed to the indexer job**, the only job the api
+  starts: on GCP, outfit-prepare is started by hand. `deploy-indexer.sh` grants
+  it once the job exists. `provision-identities.sh` removes the old
+  resource-group grant.
+- **Jobs run `node api/dist/jobs/main.js <job>`, with `--conditions=production`
+  passed through `NODE_OPTIONS`.** `az` would parse a `--args` value that starts
+  with `--` as one of its own flags.
+- **Created suspended means a Manual trigger.** ACA has no "paused" state for a
+  scheduled job, and cannot change a job's trigger in place, so
+  `provision-jobs.sh --live` deletes each job and recreates it with its real
+  trigger (a job holds no state). Cron is UTC, set to the GCP jobs'
+  America/New_York times at EST.
+- **`upload-copy` runs up to `UPLOAD_COPY_MAX_EXECUTIONS` (3) at once**; the md5
+  claim makes that safe, as with Cloud Tasks' concurrency. The drains run 1 at a
+  time. The upload job's replica timeout is 2100 s, above the 1800 s message
+  visibility.
+- **Not in this batch:**
+  - `deploy-web.sh`: blocked on D6 code, which is not written yet (`VITE_API_BASE`
+    in `web/src/lib/api.ts`, and the api's prod-disabled CORS gate in `server.ts`).
+  - The monthly calibration job: it is its own image on GCP, not an api-image
+    job.
+  - The index-scan queue wake (still hourly).
+  - Item 8: the deploy workflows.
+
 **Step 4 — Prove Google access from Azure (S).** Set the Container Apps secrets; run
 `verify-g1-dwd.sh` (Drive, Sheets, Gmail as the DWD subject) from a Container App.
 This is the one integration that cannot be faked. *Gate:* all three succeed.

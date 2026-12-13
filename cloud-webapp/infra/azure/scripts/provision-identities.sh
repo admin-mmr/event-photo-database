@@ -104,7 +104,9 @@ for scope in "$DERIV_SCOPE" "$STAGING_SCOPE"; do
 done
 grant "$API" "MMR Photos Blob Index Tags" "$STAGING_SCOPE"
 grant "$API" "Storage Queue Data Contributor" "$STAGING_SCOPE"
-grant "$API" "MMR Photos Job Starter" "$RG_SCOPE"
+# Job Starter is granted per job by deploy-indexer.sh (the only job the api
+# starts), once the job exists. Remove a resource-group grant left by an older run.
+az role assignment delete --assignee "$API" --role "MMR Photos Job Starter" --scope "$RG_SCOPE" -o none 2>/dev/null || true
 cosmos_grant "$API"
 
 log "matcher ($ID_MATCHER)"
