@@ -8,7 +8,7 @@
 # Secrets are set HERE and only here; provision-jobs.sh copies them from this
 # app to the api-image jobs. Export a secret's variable to set or change it;
 # leave it unset to keep the current value. The first deploy needs
-# SYNC_TRIGGER_TOKEN and GOOGLE_SA_KEY_JSON (the DWD service-account key: Azure
+# SYNC_TRIGGER_TOKEN, GCP_PROJECT_ID and GOOGLE_SA_KEY_JSON (the DWD service-account key: Azure
 # has no metadata server to mint Google tokens from).
 #
 #   IMAGE_TAG=sha-<commit> FIREBASE_PROJECT_ID=… MASTER_SPREADSHEET_ID=… ./deploy-api.sh
@@ -24,7 +24,7 @@ require_published "$IMAGE"
 
 collect_secrets
 if ! exists az containerapp show -g "$AZ_RG" -n "$APP_API"; then
-  for v in SYNC_TRIGGER_TOKEN GOOGLE_SA_KEY_JSON; do
+  for v in SYNC_TRIGGER_TOKEN GOOGLE_SA_KEY_JSON GCP_PROJECT_ID; do
     [[ -n "${!v:-}" ]] || die "first deploy of $APP_API needs $v exported"
   done
 fi
