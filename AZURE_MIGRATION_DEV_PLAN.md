@@ -1494,6 +1494,46 @@ half of the scratch gate. Decisions taken while writing them:
   - The index-scan queue wake (still hourly).
   - Item 8: the deploy workflows.
 
+*Scratch gate run (2026-12-14), app/job half: PASSED, with one api bug found.*
+On a throwaway group (`mmr-photos-scratch`, `NAME_SUFFIX=scr1213`, serverless
+Cosmos in `eastus2`), the infra scripts, the four deploy scripts and
+`provision-jobs.sh` ran end to end:
+- **What deployed:** 3 apps, 11 jobs; `/api/health` answered 200.
+- **Second pass:** all eight scripts ran again with no secrets exported. The
+  snapshot was identical before and after: resources, app and job config,
+  env and secret counts, 12 scoped RBAC grants, Cosmos grants.
+- **`provision-jobs.sh --live` and back:** gave the six scheduled jobs the right
+  UTC cron and the three queue jobs their queues (`maxExecutions` 3 for
+  upload-copy, 1 for the drains, scaler authenticated as the api identity), then
+  returned all nine to Manual.
+- **`assert-footprint.sh`:** passed, 83 checks.
+
+The api secrets were throwaway values, so nothing reached Google.
+
+Found and fixed:
+- **The api's Cosmos store hung every query that needs a query plan** (PR #147).
+  `maxItemCount: -1` with `ORDER BY`, `OFFSET`/`LIMIT` or `TOP` spins forever in
+  `@azure/cosmos` 4.10.0 against the real service, and blocks the event loop.
+  The `reference-retention` job sat at Running for 25 minutes on an empty
+  container. Unit tests and the emulator never hit it. Reproduced locally, and
+  fixed with a positive page size.
+- **Setting a Container Apps secret creates no revision**, so a deploy that changed
+  only a secret left replicas on the old value. `deploy_app` now restarts the
+  revision in that case.
+- **The Cosmos control plane sporadically answers "Unauthorized"** to calls that
+  succeed when repeated. This hit a database create, a database show and a
+  container show. `cosmos_retry` (in `common.sh`) wraps every Cosmos SQL call.
+- **The api refuses to start on Azure without `GCP_PROJECT_ID`.** It is now required
+  on first deploy.
+- A real-shaped service-account key is needed even for a smoke test:
+  firebase-admin validates `private_key` at import.
+
+Still unproven, pending #147 and a republished image:
+- an api-image job running to completion in Azure;
+- a KEDA queue wake starting a job;
+- the matcher and outfit apps loading weights. The scratch `models` container was
+  empty, and staging the weights needs `gcloud auth login`.
+
 **Step 4 — Prove Google access from Azure (S).** Set the Container Apps secrets; run
 `verify-g1-dwd.sh` (Drive, Sheets, Gmail as the DWD subject) from a Container App.
 This is the one integration that cannot be faked. *Gate:* all three succeed.
