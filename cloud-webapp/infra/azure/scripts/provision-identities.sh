@@ -79,11 +79,11 @@ cosmos_grant() {
   # Cosmos DB Built-in Data Contributor (data plane; not an Azure RBAC role).
   local role="00000000-0000-0000-0000-000000000002"
   local scope="/" have
-  have="$(az cosmosdb sql role assignment list -g "$AZ_RG" -a "$COSMOS_ACCOUNT" \
+  have="$(cosmos_retry az cosmosdb sql role assignment list -g "$AZ_RG" -a "$COSMOS_ACCOUNT" \
     --query "[?principalId=='$pid' && ends_with(roleDefinitionId, '$role')] | length(@)" -o tsv)"
   if [[ "$have" == "0" ]]; then
     log "  cosmos data contributor"
-    az cosmosdb sql role assignment create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" \
+    cosmos_retry az cosmosdb sql role assignment create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" \
       --role-definition-id "$role" --principal-id "$pid" --scope "$scope" -o none
   fi
 }

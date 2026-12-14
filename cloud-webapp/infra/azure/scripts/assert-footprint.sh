@@ -41,7 +41,7 @@ done
 check "cosmos free tier" \
   "$(az cosmosdb show -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --query enableFreeTier -o tsv | lower)" "$COSMOS_FREE_TIER"
 while read -r name pk ttl; do
-  info="$(az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
+  info="$(cosmos_retry az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
     --query '{pk: resource.partitionKey.paths[0], ttl: resource.defaultTtl}' -o json)"
   check "container $name partition key" "$(jq -r .pk <<<"$info")" "$pk"
   if [[ "$ttl" == "on" ]]; then want="-1"; else want="null"; fi

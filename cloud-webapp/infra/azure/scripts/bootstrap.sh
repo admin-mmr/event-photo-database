@@ -72,27 +72,6 @@ free_now="$(az cosmosdb show -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --query enableFree
 [[ "$(tr '[:upper:]' '[:lower:]' <<<"$free_now")" == "$COSMOS_FREE_TIER" ]] \
   || die "cosmos account free tier is $free_now, wanted $COSMOS_FREE_TIER (fixed at creation)"
 
-# The Cosmos control plane answers "(Unauthorized) The client is not authorized
-# for this operation" now and then, to calls that succeed when repeated: seen
-# 2026-12-14 on a database create right after the account was made, and an hour
-# later on a plain `sql database show`. Retry that one error only; anything else
-# (NotFound included, which exists() reads) passes straight through. stdout is
-# kept clean for callers that capture it; stderr is replayed on failure.
-cosmos_retry() {
-  local i out err rc
-  err="$(mktemp)"
-  for i in 1 2 3 4 5 6 7 8; do
-    if out="$("$@" 2>"$err")"; then
-      [[ -n "$out" ]] && printf '%s\n' "$out"
-      rm -f "$err"; return 0
-    fi
-    grep -q 'Unauthorized' "$err" || break
-    log "  cosmos answered Unauthorized, retry $i in 20s"
-    sleep 20
-  done
-  cat "$err" >&2; rm -f "$err"; return 1
-}
-
 log "cosmos database $COSMOS_DATABASE"
 if ! exists cosmos_retry az cosmosdb sql database show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE"; then
   if [[ "$COSMOS_FREE_TIER" == "true" ]]; then
