@@ -50,10 +50,11 @@ exists az containerapp show -g "$AZ_RG" -n "$APP_API" || die "deploy the api fir
 copy_api_secrets
 api_env
 secret_env_refs job "-"
+# NODE_OPTIONS replaces the image's own (--enable-source-maps), so keep that too.
 # --conditions=production resolves @cloud-webapp/shared to its built output (see
 # api/Dockerfile's CMD). Passed through NODE_OPTIONS because az would read a
 # --args value that starts with "--" as one of its own flags.
-ENV_ARGS+=("NODE_OPTIONS=--conditions=production")
+ENV_ARGS+=("NODE_OPTIONS=--enable-source-maps --conditions=production")
 
 #   name                 trigger   spec                       timeout
 JOBS="
@@ -68,7 +69,9 @@ drive-sync           Schedule  0_11_*_*_*                 1800
 email-daily          Schedule  0_12_*_*_*                 1800
 "
 
-while read -r job trigger spec timeout; do
+# Read the table on fd 3, not stdin: an az call inside the loop that reads stdin
+# would swallow the rest of the table.
+while read -r job trigger spec timeout <&3; do
   [[ -n "$job" ]] || continue
   spec="${spec//_/ }"
   if [[ "$LIVE" != true ]]; then trigger=Manual; spec=-; fi
@@ -76,7 +79,7 @@ while read -r job trigger spec timeout; do
   [[ "$job" == "upload-copy" ]] && MAX_EXECUTIONS="${UPLOAD_COPY_MAX_EXECUTIONS:-3}"
   deploy_job "${JOB_PREFIX}${job}${NAME_SUFFIX:+-$NAME_SUFFIX}" "$IMAGE" "$ID_API" 1 2Gi "$timeout" 0 \
     "$trigger" "$spec" node api/dist/jobs/main.js "$job"
-done <<<"$JOBS"
+done 3<<<"$JOBS"
 
 if [[ "$LIVE" == true ]]; then
   log "done: jobs LIVE (scheduled + queue-triggered)"

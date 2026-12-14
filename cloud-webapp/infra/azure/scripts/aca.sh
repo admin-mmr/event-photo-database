@@ -175,11 +175,22 @@ deploy_app() {
       log "  secrets on $name: $(printf '%s ' "${SECRET_ARGS[@]%%=*}")"
       az containerapp secret set -g "$AZ_RG" -n "$name" --secrets "${SECRET_ARGS[@]}" -o none
     fi
+    local before after
+    before="$(az containerapp show -g "$AZ_RG" -n "$name" --query properties.latestRevisionName -o tsv)"
     log "update app $name → $image"
     az containerapp update -g "$AZ_RG" -n "$name" --image "$image" \
       --cpu "$cpu" --memory "$mem" --min-replicas 0 --max-replicas "$maxr" \
       --scale-rule-name http --scale-rule-type http --scale-rule-http-concurrency "$conc" \
       --set-env-vars "${ENV_ARGS[@]}" -o none
+    # A secret is read when a replica starts. Setting one creates NO revision,
+    # and neither does an update whose template is unchanged, so a deploy that
+    # only changed a secret left every replica on the old value (seen in the
+    # 2026-12-14 scratch run). Restart the revision in that case.
+    after="$(az containerapp show -g "$AZ_RG" -n "$name" --query properties.latestRevisionName -o tsv)"
+    if [[ ${#SECRET_ARGS[@]} -gt 0 && "$before" == "$after" ]]; then
+      log "  restarting $after so it reads the new secrets"
+      az containerapp revision restart -g "$AZ_RG" -n "$name" --revision "$after" -o none
+    fi
   fi
 }
 
