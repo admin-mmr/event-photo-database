@@ -72,23 +72,29 @@ free_now="$(az cosmosdb show -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --query enableFree
 [[ "$(tr '[:upper:]' '[:lower:]' <<<"$free_now")" == "$COSMOS_FREE_TIER" ]] \
   || die "cosmos account free tier is $free_now, wanted $COSMOS_FREE_TIER (fixed at creation)"
 
-# For a minute or two after an account is created, its first database create
-# can answer "(Unauthorized) The client is not authorized" (seen 2026-12-14 on a
-# fresh serverless account; the same call succeeded seconds later). Retry that
-# one error only; anything else is fatal.
+# The Cosmos control plane answers "(Unauthorized) The client is not authorized
+# for this operation" now and then, to calls that succeed when repeated: seen
+# 2026-12-14 on a database create right after the account was made, and an hour
+# later on a plain `sql database show`. Retry that one error only; anything else
+# (NotFound included, which exists() reads) passes straight through. stdout is
+# kept clean for callers that capture it; stderr is replayed on failure.
 cosmos_retry() {
-  local i out
+  local i out err rc
+  err="$(mktemp)"
   for i in 1 2 3 4 5 6 7 8; do
-    if out="$("$@" 2>&1)"; then return 0; fi
-    grep -q 'Unauthorized' <<<"$out" || { printf '%s\n' "$out" >&2; return 1; }
-    log "  cosmos not ready yet (Unauthorized), retry $i in 20s"
+    if out="$("$@" 2>"$err")"; then
+      [[ -n "$out" ]] && printf '%s\n' "$out"
+      rm -f "$err"; return 0
+    fi
+    grep -q 'Unauthorized' "$err" || break
+    log "  cosmos answered Unauthorized, retry $i in 20s"
     sleep 20
   done
-  printf '%s\n' "$out" >&2; return 1
+  cat "$err" >&2; rm -f "$err"; return 1
 }
 
 log "cosmos database $COSMOS_DATABASE"
-if ! exists az cosmosdb sql database show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE"; then
+if ! exists cosmos_retry az cosmosdb sql database show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE"; then
   if [[ "$COSMOS_FREE_TIER" == "true" ]]; then
     cosmos_retry az cosmosdb sql database create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE" \
       --throughput "$COSMOS_SHARED_RU" -o none
@@ -115,17 +121,17 @@ while read -r name pk ttl; do
   # by the adapter from expireAt, G7) expire. Off = the setting is absent.
   ttl_args=()
   [[ "$ttl" == "on" ]] && ttl_args=(--ttl -1)
-  if exists az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name"; then
-    have_pk="$(az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
+  if exists cosmos_retry az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name"; then
+    have_pk="$(cosmos_retry az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
       --query 'resource.partitionKey.paths[0]' -o tsv)"
     [[ "$have_pk" == "$pk" ]] \
       || die "container $name is partitioned on $have_pk, code says $pk (fixed at creation: recreate + re-copy)"
     log "  update $name ($pk, ttl $ttl)"
-    az cosmosdb sql container update -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
+    cosmos_retry az cosmosdb sql container update -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
       --idx "@$idx" ${ttl_args[@]+"${ttl_args[@]}"} -o none
   else
     log "  create $name ($pk, ttl $ttl)"
-    az cosmosdb sql container create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
+    cosmos_retry az cosmosdb sql container create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
       --partition-key-path "$pk" --idx "@$idx" ${ttl_args[@]+"${ttl_args[@]}"} -o none
   fi
 done <<<"$CONTAINERS"
