@@ -171,6 +171,9 @@ function withTtl(collection: string, row: DocData, nowMs = Date.now()): DocData 
 
 const DEFAULT_PARTITION_KEY = '/id';
 
+/** Page size for `query()`. Must be POSITIVE — see the comment in sdkOps().query. */
+export const QUERY_PAGE_SIZE = 1000;
+
 export function partitionKeyPath(collection: string): string {
   return PARTITION_KEYS[collection] ?? DEFAULT_PARTITION_KEY;
 }
@@ -669,9 +672,15 @@ export function sdkOps(database: CosmosDatabaseLike): CosmosOps {
     },
 
     async query(collection, sql) {
+      // NEVER maxItemCount: -1. Against the real service (@azure/cosmos 4.10.0),
+      // -1 on any query that needs a query plan — ORDER BY, OFFSET/LIMIT, TOP —
+      // spins forever in a synchronous loop, so the event loop blocks and not even
+      // a timer fires. Found in the 2026-12-14 scratch run (a job hung 25 min on
+      // an EMPTY container); unit tests and the emulator never hit it. fetchAll()
+      // pages through every result anyway; this only sets the page size.
       const res = await database
         .container(collection)
-        .items.query(sql, { maxItemCount: -1 })
+        .items.query(sql, { maxItemCount: QUERY_PAGE_SIZE })
         .fetchAll();
       return res.resources as DocData[];
     },

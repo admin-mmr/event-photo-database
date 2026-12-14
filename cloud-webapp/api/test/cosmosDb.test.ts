@@ -15,10 +15,12 @@ import {
   CosmosStore,
   PARTITION_KEYS,
   PreconditionFailedError,
+  QUERY_PAGE_SIZE,
   TTL_FIELDS,
   decodeDocId,
   encodeDocId,
   partitionKeyPath,
+  sdkOps,
   ttlSecondsUntil,
   type CosmosOps,
 } from '../src/lib/db/cosmosDb.js';
@@ -262,5 +264,29 @@ describe('PARTITION_KEYS is the complete container list', () => {
     expect(used.size).toBeGreaterThan(15); // the scan itself works
     const missing = [...used].filter((c) => !(c in PARTITION_KEYS)).sort();
     expect(missing).toEqual([]);
+  });
+});
+
+describe('Cosmos adapter — query page size', () => {
+  // maxItemCount -1 + ORDER BY / OFFSET / TOP hangs @azure/cosmos 4.10.0 against
+  // the real service with the event loop blocked (2026-12-14 scratch run).
+  it('never asks the SDK for maxItemCount -1', async () => {
+    const seen: unknown[] = [];
+    const db = {
+      container: () => ({
+        items: {
+          query: (_sql: unknown, opts: unknown) => {
+            seen.push(opts);
+            return { fetchAll: async () => ({ resources: [] }) };
+          },
+        },
+      }),
+    };
+    await sdkOps(db as unknown as Parameters<typeof sdkOps>[0]).query('photos', {
+      query: 'SELECT * FROM c ORDER BY c.createdAt ASC OFFSET 0 LIMIT 5',
+      parameters: [],
+    });
+    expect(seen).toEqual([{ maxItemCount: QUERY_PAGE_SIZE }]);
+    expect(QUERY_PAGE_SIZE).toBeGreaterThan(0);
   });
 });
