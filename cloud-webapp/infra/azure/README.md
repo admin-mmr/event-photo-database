@@ -17,6 +17,11 @@ The Azure deployment of the same code that runs on GCP. Layout and rules come fr
 | `../../../.github/workflows/publish-images.yml` | Builds api / matcher / indexer / outfit-tagger, refuses any image with model weights, pushes to GHCR on main | Step 3 |
 | `scripts/provision-storage-policy.sh` | CORS, soft delete, lifecycle per account (D11) | Step 3 |
 | `scripts/provision-budget.sh` | $10/month budget on `app=event-photos`, Log Analytics daily cap | Step 3 |
+| `scripts/aca.sh` | Container Apps helpers for the deploy scripts: `sha-` image pin + anonymous-pull check, merged env, secrets set only when exported, `AZURE_CLIENT_ID` per identity | Step 3 |
+| `scripts/deploy-matcher.sh`, `deploy-outfit-tagger.sh` | Internal-ingress apps (0..3 replicas) + the manual `outfit-prep` job; weights from the `models` container | Step 3 |
+| `scripts/deploy-api.sh` | External-ingress api (0..10 replicas); the ONE place secrets are set; smoke-tests `/api/health`. Run after the matcher/outfit (reads their FQDNs) | Step 3 |
+| `scripts/deploy-indexer.sh` | Manual job the api starts per event (4 vCPU / 8 GiB, 86400 s, 1 retry); grants the api Job Starter on it alone | Step 3 |
+| `scripts/provision-jobs.sh` | The nine api-image machine jobs, created SUSPENDED (manual); `--live` gives them their queue/cron triggers at cutover | Step 3 |
 | `scripts/assert-footprint.sh` | Rule 4: read the live state, fail on drift | Step 3 |
 | `policies/` | Lifecycle rules and the two custom role definitions | Step 3 |
 

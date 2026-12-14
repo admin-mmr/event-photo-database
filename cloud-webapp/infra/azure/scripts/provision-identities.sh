@@ -79,11 +79,11 @@ cosmos_grant() {
   # Cosmos DB Built-in Data Contributor (data plane; not an Azure RBAC role).
   local role="00000000-0000-0000-0000-000000000002"
   local scope="/" have
-  have="$(az cosmosdb sql role assignment list -g "$AZ_RG" -a "$COSMOS_ACCOUNT" \
+  have="$(cosmos_retry az cosmosdb sql role assignment list -g "$AZ_RG" -a "$COSMOS_ACCOUNT" \
     --query "[?principalId=='$pid' && ends_with(roleDefinitionId, '$role')] | length(@)" -o tsv)"
   if [[ "$have" == "0" ]]; then
     log "  cosmos data contributor"
-    az cosmosdb sql role assignment create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" \
+    cosmos_retry az cosmosdb sql role assignment create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" \
       --role-definition-id "$role" --principal-id "$pid" --scope "$scope" -o none
   fi
 }
@@ -104,7 +104,9 @@ for scope in "$DERIV_SCOPE" "$STAGING_SCOPE"; do
 done
 grant "$API" "MMR Photos Blob Index Tags" "$STAGING_SCOPE"
 grant "$API" "Storage Queue Data Contributor" "$STAGING_SCOPE"
-grant "$API" "MMR Photos Job Starter" "$RG_SCOPE"
+# Job Starter is granted per job by deploy-indexer.sh (the only job the api
+# starts), once the job exists. Remove a resource-group grant left by an older run.
+az role assignment delete --assignee "$API" --role "MMR Photos Job Starter" --scope "$RG_SCOPE" -o none 2>/dev/null || true
 cosmos_grant "$API"
 
 log "matcher ($ID_MATCHER)"

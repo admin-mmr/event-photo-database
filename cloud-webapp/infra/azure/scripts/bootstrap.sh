@@ -73,12 +73,12 @@ free_now="$(az cosmosdb show -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --query enableFree
   || die "cosmos account free tier is $free_now, wanted $COSMOS_FREE_TIER (fixed at creation)"
 
 log "cosmos database $COSMOS_DATABASE"
-if ! exists az cosmosdb sql database show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE"; then
+if ! exists cosmos_retry az cosmosdb sql database show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE"; then
   if [[ "$COSMOS_FREE_TIER" == "true" ]]; then
-    az cosmosdb sql database create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE" \
+    cosmos_retry az cosmosdb sql database create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE" \
       --throughput "$COSMOS_SHARED_RU" -o none
   else
-    az cosmosdb sql database create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE" -o none
+    cosmos_retry az cosmosdb sql database create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -n "$COSMOS_DATABASE" -o none
   fi
 fi
 
@@ -100,17 +100,17 @@ while read -r name pk ttl; do
   # by the adapter from expireAt, G7) expire. Off = the setting is absent.
   ttl_args=()
   [[ "$ttl" == "on" ]] && ttl_args=(--ttl -1)
-  if exists az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name"; then
-    have_pk="$(az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
+  if exists cosmos_retry az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name"; then
+    have_pk="$(cosmos_retry az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
       --query 'resource.partitionKey.paths[0]' -o tsv)"
     [[ "$have_pk" == "$pk" ]] \
       || die "container $name is partitioned on $have_pk, code says $pk (fixed at creation: recreate + re-copy)"
     log "  update $name ($pk, ttl $ttl)"
-    az cosmosdb sql container update -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
+    cosmos_retry az cosmosdb sql container update -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
       --idx "@$idx" ${ttl_args[@]+"${ttl_args[@]}"} -o none
   else
     log "  create $name ($pk, ttl $ttl)"
-    az cosmosdb sql container create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
+    cosmos_retry az cosmosdb sql container create -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
       --partition-key-path "$pk" --idx "@$idx" ${ttl_args[@]+"${ttl_args[@]}"} -o none
   fi
 done <<<"$CONTAINERS"

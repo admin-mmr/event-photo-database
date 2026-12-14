@@ -27,12 +27,21 @@ for job in $(az containerapp job list -g "$AZ_RG" --query "[?ends_with(propertie
   check "job $job on Consumption" \
     "$(az containerapp job show -g "$AZ_RG" -n "$job" --query "properties.workloadProfileName || 'Consumption'" -o tsv)" "Consumption"
 done
+# The matcher and outfit-tagger have no auth of their own: on Azure, internal
+# ingress is the only thing keeping the internet out (googleCredentials.ts).
+source "$SCRIPT_DIR/aca.sh"
+for app in "$APP_MATCHER" "$APP_OUTFIT"; do
+  if exists az containerapp show -g "$AZ_RG" -n "$app"; then
+    check "app $app ingress is internal" \
+      "$(az containerapp show -g "$AZ_RG" -n "$app" --query 'properties.configuration.ingress.external' -o tsv | lower)" "false"
+  fi
+done
 
 # ── Cosmos ────────────────────────────────────────────────────────────────────
 check "cosmos free tier" \
   "$(az cosmosdb show -g "$AZ_RG" -n "$COSMOS_ACCOUNT" --query enableFreeTier -o tsv | lower)" "$COSMOS_FREE_TIER"
 while read -r name pk ttl; do
-  info="$(az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
+  info="$(cosmos_retry az cosmosdb sql container show -g "$AZ_RG" -a "$COSMOS_ACCOUNT" -d "$COSMOS_DATABASE" -n "$name" \
     --query '{pk: resource.partitionKey.paths[0], ttl: resource.defaultTtl}' -o json)"
   check "container $name partition key" "$(jq -r .pk <<<"$info")" "$pk"
   if [[ "$ttl" == "on" ]]; then want="-1"; else want="null"; fi
